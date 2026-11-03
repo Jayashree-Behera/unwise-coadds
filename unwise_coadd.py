@@ -32,6 +32,10 @@ from astrometry.util.miscutils import line_segments_intersect as _line_segments_
 # Bit-identical, ~2.5x faster replacement for
 # astrometry.util.miscutils.patch_image; see fast_patch.py.
 from fast_patch import patch_image
+# Serves the WISE metadata columns from a .npy cache on a fast filesystem
+# when UNWISE_META_CACHE is set; see meta_cache.py. Falls back to a plain
+# fits_table() read when it is not.
+from meta_cache import cached_fits_table
 from astrometry.util.util import Tan, Sip, flat_median_f
 from astrometry.util.resample import resample_with_wcs, OverlapError
 from astrometry.util.run_command import run_command
@@ -375,7 +379,7 @@ def get_wise_frames(racen, deccen, band, margin=1.7):
     # full rows only for the survivors. WISE.row is the index into the
     # original file, exactly as arange-then-cut produced.
     t0 = _time()
-    coords = fits_table(index_fname, columns=['ra', 'dec'])
+    coords = cached_fits_table(index_fname, ['ra', 'dec'])
     print('Read', len(coords), 'WISE L1b frames from ' + index_fname)
     rows = np.flatnonzero(is_nearby(coords.ra, coords.dec, racen, deccen,
                                     margin, fast=True))
@@ -432,7 +436,7 @@ def get_wise_frames(racen, deccen, band, margin=1.7):
 
     def _read_and_cut(spec):
         nbands, name, fn, cols = spec
-        T = fits_table(fn, columns=cols)
+        T = cached_fits_table(fn, cols)
         nread = len(T)
         T.cut(is_nearby(T.ra, T.dec, racen, deccen, 2.*margin, fast=True))
         return nbands, name, fn, nread, T
