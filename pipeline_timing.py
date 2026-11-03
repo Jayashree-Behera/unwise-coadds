@@ -35,6 +35,23 @@ except ValueError:
 
 ENABLED = _EVERY > 0
 
+# When UNWISE_TIMING_TRACE is set, each coarse PHASE_* stage announces when it
+# begins and ends. Totals alone cannot say *when* a phase ran, which is what
+# is needed to attribute a memory peak to the phase that caused it. Only
+# PHASE_* names are traced: the fine-grained stages run thousands of times per
+# coadd and would bury the log.
+_TRACE = os.environ.get('UNWISE_TIMING_TRACE', '') not in ('', '0')
+
+
+def _mark(event, name):
+    if not (_TRACE and name.startswith('PHASE_')):
+        return
+    # Flushed so the marker's position in the log reflects when it happened,
+    # not when the buffer happened to drain.
+    sys.stdout.write('[memtrace] %.3f %s %s\n' % (time.time(), event, name))
+    sys.stdout.flush()
+
+
 _TIME = {}
 _N = {}
 _COUNT = {}
@@ -48,6 +65,7 @@ class _Stage(object):
         self.name = name
 
     def __enter__(self):
+        _mark('ENTER', self.name)
         self.t0 = time.time()
         return self
 
@@ -55,6 +73,7 @@ class _Stage(object):
         dt = time.time() - self.t0
         _TIME[self.name] = _TIME.get(self.name, 0.0) + dt
         _N[self.name] = _N.get(self.name, 0) + 1
+        _mark('EXIT', self.name)
         return False
 
 
