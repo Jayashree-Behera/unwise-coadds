@@ -26,6 +26,7 @@ preferred and RAM-backed candidates are skipped; UNWISE_SPILL_DIR overrides.
 '''
 from __future__ import print_function
 
+import atexit
 import errno
 import os
 import pickle
@@ -174,7 +175,16 @@ class R1Store(object):
         root = root or spill_root()
         self.root = root
         self.fstype = filesystem_type(root)
-        self.dir = tempfile.mkdtemp(prefix=prefix, dir=root)
+        # Name the directory after the job and tile so an abandoned spill
+        # can be traced back to what left it behind.
+        tag = os.environ.get('SLURM_JOB_ID') or str(os.getpid())
+        self.dir = tempfile.mkdtemp(prefix='%s%s-' % (prefix, tag), dir=root)
+        # Only the process that created the spill may delete it. Round-1
+        # workers are forked from this one and inherit the atexit hook
+        # below; without this guard the first worker to exit would delete
+        # the spill directory out from under the parent.
+        self._owner_pid = os.getpid()
+        self._closed = False
         self.chunk_bytes = chunk_bytes or (
             _env_int('UNWISE_SPILL_CHUNK_MB', 256) * 1024 * 1024)
         self.nput = 0
@@ -204,6 +214,16 @@ class R1Store(object):
                   'point UNWISE_SPILL_DIR somewhere larger.'
                   % (self.need / 1073741824.0, root,
                      self.avail / 1073741824.0))
+        # A crash or an unhandled exception must not leave hundreds of GB
+        # on a shared filesystem. This covers normal exit and unhandled
+        # exceptions; a SIGKILL still cannot be caught, which is why
+        # cleanup_stale() exists.
+        atexit.register(self._atexit)
+
+    def _atexit(self):
+        if not self._closed and os.getpid() == self._owner_pid:
+            print('round-1 spill: cleaning up %s' % self.dir)
+            self.close()
 
     def chunk_path(self, idx):
         return os.path.join(self.dir, 'chunk-%06d.pkl' % idx)
@@ -294,6 +314,10 @@ class R1Store(object):
                 raise
 
     def close(self):
+        # A forked worker inherits this object; only the creator may delete.
+        if self._closed or os.getpid() != self._owner_pid:
+            return
+        self._closed = True
         self._close_write_chunk()
         for f in self._readers.values():
             try:
@@ -379,3 +403,65 @@ class SpilledList(object):
 
     def close(self):
         self.store.close()
+
+
+def cleanup_stale(root=None, older_than_hours=24, dry_run=False):
+    '''Remove spill directories left behind by jobs that were killed.
+
+    close() and the atexit hook cover every exit the process can observe,
+    but a SIGKILL -- an out-of-memory kill or a hard Slurm timeout -- leaves
+    the directory on disk. On a shared filesystem that is hundreds of GB
+    nobody is accounting for, so this sweeps up anything old enough that it
+    cannot belong to a running job.
+
+    Returns (number removed, bytes reclaimed).
+    '''
+    import time
+    root = root or spill_root()
+    cutoff = time.time() - older_than_hours * 3600.0
+    nremoved, nbytes = 0, 0
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return (0, 0)
+    for name in entries:
+        if not name.startswith('unwise-r1-'):
+            continue
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        try:
+            if os.path.getmtime(d) > cutoff:
+                continue
+            size = 0
+            for dirpath, _, files in os.walk(d):
+                for fn in files:
+                    try:
+                        size += os.path.getsize(os.path.join(dirpath, fn))
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+        print('%s stale spill %s (%.1f GB)'
+              % ('would remove' if dry_run else 'removing', d,
+                 size / 1073741824.0))
+        if not dry_run:
+            shutil.rmtree(d, ignore_errors=True)
+        nremoved += 1
+        nbytes += size
+    return (nremoved, nbytes)
+
+
+if __name__ == '__main__':
+    import argparse
+    p = argparse.ArgumentParser(
+        description='Sweep up round-1 spill directories left by killed jobs.')
+    p.add_argument('--dir', default=None,
+                   help='where to look (default: the usual spill root)')
+    p.add_argument('--hours', type=float, default=24.0,
+                   help='only remove directories older than this')
+    p.add_argument('-n', '--dry-run', action='store_true')
+    a = p.parse_args()
+    n, b = cleanup_stale(a.dir, a.hours, a.dry_run)
+    print('%d stale spill director%s, %.1f GB'
+          % (n, 'y' if n == 1 else 'ies', b / 1073741824.0))
