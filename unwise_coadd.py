@@ -36,6 +36,9 @@ from fast_patch import patch_image
 # when UNWISE_META_CACHE is set; see meta_cache.py. Falls back to a plain
 # fits_table() read when it is not.
 from meta_cache import cached_fits_table
+# Keeps round-1 results on disk for very deep fields, where holding them all
+# in memory is what makes a pole field impossible; see r1_spill.py.
+import r1_spill
 from astrometry.util.util import Tan, Sip, flat_median_f
 from astrometry.util.resample import resample_with_wcs, OverlapError
 from astrometry.util.run_command import run_command
@@ -2999,6 +3002,13 @@ def coadd_wise(tile, cowcs, WISE, ps, band, mp1, mp2,
                 % (nacc, num_round1_images))
         del rimgs[:]
 
+    # Round 2 has consumed every round-1 result, so the spill directory can
+    # go. Done here rather than at the end of _coadd_wise_round1 because
+    # rimgs outlives that function.
+    if isinstance(rimgs, r1_spill.SpilledList):
+        info(rimgs.store.stats())
+        rimgs.close()
+
     timing_report_now('round2')
     t0 = Time()
     debug('Before garbage collection:', Time()-t0)
@@ -3443,13 +3453,34 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
     zp_lookup_obj = ZPLookUp(band, poly=True)
 
     rstats = None # dummy
+    spill_store = None
     if reference is None:
-        args = []
-        for wi,wise in enumerate(WISE):
-            args.append((wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
-                         checkmd5, zp_lookup_obj))
-        rimgs = mp.map(_coadd_one_round1, args)
-        del args
+        if r1_spill.should_spill(len(WISE)):
+            # Deep field: hold round-1 results on disk rather than in RAM.
+            # mp.map() would materialise all of them in the parent at once,
+            # which is what makes a pole field impossible -- 41 GB at 4k
+            # exposures scales to roughly 1.5 TB at 200k. imap() yields them
+            # one at a time, so each is written out and released as it
+            # arrives. Order is preserved, so the accumulation below sees
+            # exactly the sequence mp.map() would have produced.
+            spill_store = r1_spill.R1Store()
+            info('Round 1: spilling results for %i exposures to %s'
+                 % (len(WISE), spill_store.dir))
+            rimgs = r1_spill.SpilledList(spill_store)
+            args = (( wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
+                      checkmd5, zp_lookup_obj)
+                    for wi, wise in enumerate(WISE))
+            for rr in mp.imap(_coadd_one_round1, args):
+                rimgs.append(rr)
+                del rr
+            info(spill_store.stats())
+        else:
+            args = []
+            for wi,wise in enumerate(WISE):
+                args.append((wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
+                             checkmd5, zp_lookup_obj))
+            rimgs = mp.map(_coadd_one_round1, args)
+            del args
     else:
         # this is intended for the case of a time-resolved coadd with full-depth reference available
         print('Warping all quadrants relative to reference image')
