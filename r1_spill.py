@@ -33,7 +33,13 @@ import pickle
 import shutil
 import tempfile
 
-DEFAULT_THRESHOLD = 60000
+# Measured: round 1 added 41.2 GB across ~3,400 exposures on 1869p121.
+BYTES_PER_FRAME = 12 * 1024 * 1024
+
+# Only used when the available memory cannot be determined. A 500 GB node
+# cannot hold round 1 for much beyond this, so it is deliberately far below
+# the exposure counts that make spilling necessary in the first place.
+DEFAULT_THRESHOLD = 20000
 
 # Filesystems that live in RAM. Spilling to one of these is worse than not
 # spilling at all: the data stays resident and is paid for twice, once in
@@ -53,8 +59,68 @@ def _env_int(name, default):
         return default
 
 
+def _read_int_file(path):
+    try:
+        with open(path) as f:
+            v = f.read().strip()
+        return None if v in ('max', '') else int(v)
+    except (IOError, OSError, ValueError):
+        return None
+
+
+def memory_budget():
+    '''Bytes of RAM this process can realistically use, or None.
+
+    Takes the smaller of what the kernel says is available and whatever
+    cgroup limit Slurm has imposed, since exceeding the latter is what
+    actually triggers the OOM killer.
+    '''
+    limits = []
+    avail = None
+    try:
+        with open('/proc/meminfo') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except (IOError, OSError, ValueError, IndexError):
+        pass
+    if avail:
+        limits.append(avail)
+    for path in ('/sys/fs/cgroup/memory.max',
+                 '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+        v = _read_int_file(path)
+        # cgroup v1 reports an absurd sentinel when unlimited.
+        if v and v < (1 << 62):
+            limits.append(v)
+    return min(limits) if limits else None
+
+
 def spill_threshold():
-    return _env_int('UNWISE_SPILL_THRESHOLD', DEFAULT_THRESHOLD)
+    '''Exposure count above which round 1 should go to disk.
+
+    Derived from the memory actually available rather than a fixed number,
+    because the limit being protected is a quantity of RAM, not a quantity
+    of exposures. A fixed count silently becomes wrong on a different node,
+    a different thread count or a field whose frames overlap the coadd more.
+    UNWISE_SPILL_THRESHOLD overrides it outright.
+    '''
+    explicit = _env_int('UNWISE_SPILL_THRESHOLD', 0)
+    if explicit > 0:
+        return explicit
+    budget = memory_budget()
+    if not budget:
+        return DEFAULT_THRESHOLD
+    try:
+        frac = float(os.environ.get('UNWISE_SPILL_FRACTION', '') or 0.5)
+    except ValueError:
+        frac = 0.5
+    frac = min(max(frac, 0.05), 0.95)
+    # Round 1 is not the only thing resident -- the coadd planes, the
+    # worker processes and warp recovery all want memory at the same time --
+    # so only part of the budget may go to held results.
+    n = int((budget * frac) / float(BYTES_PER_FRAME))
+    return max(n, 1000)
 
 
 def should_spill(nframes):
@@ -142,11 +208,10 @@ def spill_root():
         % ', '.join(skipped))
 
 
-def estimate_bytes(nframes, bytes_per_frame=12582912):
+def estimate_bytes(nframes, bytes_per_frame=BYTES_PER_FRAME):
     '''Rough spill size for `nframes` exposures.
 
-    The default is measured: round 1 added 41.2 GB across ~3,400 exposures
-    on 1869p121, about 12 MB each. It varies with how much of the frame
+    Measured at about 12 MB each, but it varies with how much of the frame
     overlaps the coadd, so treat this as an order of magnitude.
     '''
     return nframes * bytes_per_frame
