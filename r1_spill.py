@@ -18,6 +18,11 @@ Spilling trades memory for I/O -- each result is written once and read back
 two or three times -- so it is off by default and switches on only when the
 exposure count makes it worthwhile. UNWISE_SPILL_THRESHOLD sets that count
 (default 60000) and UNWISE_SPILL=0/1 forces it off or on.
+
+The spill directory must be on real storage. Perlmutter compute nodes are
+diskless, so /tmp, $TMPDIR and /dev/shm are all tmpfs, and spilling there
+would keep every result in RAM while pretending otherwise. $SCRATCH is
+preferred and RAM-backed candidates are skipped; UNWISE_SPILL_DIR overrides.
 '''
 from __future__ import print_function
 
@@ -28,6 +33,13 @@ import shutil
 import tempfile
 
 DEFAULT_THRESHOLD = 60000
+
+# Filesystems that live in RAM. Spilling to one of these is worse than not
+# spilling at all: the data stays resident and is paid for twice, once in
+# the page cache and once while being written. Perlmutter compute nodes are
+# diskless, so /tmp, $TMPDIR and /dev/shm are all tmpfs there -- the obvious
+# "node-local scratch" choice is exactly the wrong one.
+RAM_FILESYSTEMS = ('tmpfs', 'ramfs', 'devtmpfs')
 
 
 def _env_int(name, default):
@@ -52,65 +64,251 @@ def should_spill(nframes):
     return nframes > spill_threshold()
 
 
-def spill_root():
-    '''Directory to spill into.
+def filesystem_type(path):
+    '''Filesystem type backing `path`, or None if it cannot be determined.
 
-    Prefers an explicit setting, then node-local scratch, then $SCRATCH.
-    Falls back to the system temp dir, which on a compute node is node-local
-    and therefore still fast.
+    Resolves against the longest matching mount point so that a bind mount
+    or a nested filesystem is reported rather than its parent.
     '''
-    for var in ('UNWISE_SPILL_DIR', 'SLURM_TMPDIR', 'TMPDIR', 'SCRATCH'):
+    try:
+        path = os.path.realpath(path)
+        with open('/proc/mounts') as f:
+            lines = f.readlines()
+    except (IOError, OSError):
+        return None
+    best, best_type = '', None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = parts[1].replace('\\040', ' ')
+        if path == mnt or path.startswith(mnt.rstrip('/') + '/'):
+            if len(mnt) >= len(best):
+                best, best_type = mnt, parts[2]
+    return best_type
+
+
+def is_ram_backed(path):
+    return filesystem_type(path) in RAM_FILESYSTEMS
+
+
+def free_bytes(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except (OSError, AttributeError):
+        return None
+
+
+def spill_root():
+    '''Directory to spill into: real storage, large and not in RAM.
+
+    An explicit UNWISE_SPILL_DIR is honoured as given, since the caller may
+    know something this does not. Otherwise $SCRATCH is preferred and any
+    RAM-backed candidate is skipped -- on a diskless node the usual temp
+    directories would silently defeat the whole mechanism.
+    '''
+    explicit = os.environ.get('UNWISE_SPILL_DIR')
+    if explicit:
+        if not os.path.isdir(explicit):
+            raise RuntimeError(
+                'UNWISE_SPILL_DIR=%s does not exist' % explicit)
+        if is_ram_backed(explicit):
+            print('WARNING: spilling to %s, which is %s (RAM). Round-1 '
+                  'results will not leave memory and the peak will not drop.'
+                  % (explicit, filesystem_type(explicit)))
+        return explicit
+
+    skipped = []
+    for var in ('SCRATCH', 'SLURM_TMPDIR', 'TMPDIR'):
         d = os.environ.get(var)
-        if d and os.path.isdir(d):
-            return d
-    return tempfile.gettempdir()
+        if not d or not os.path.isdir(d):
+            continue
+        if is_ram_backed(d):
+            skipped.append('%s=%s (%s)' % (var, d, filesystem_type(d)))
+            continue
+        return d
+
+    d = tempfile.gettempdir()
+    if os.path.isdir(d) and not is_ram_backed(d):
+        return d
+    skipped.append('%s (%s)' % (d, filesystem_type(d)))
+
+    raise RuntimeError(
+        'round-1 spilling needs a directory on real storage, but every '
+        'candidate is in RAM: %s. Set UNWISE_SPILL_DIR to a path on a '
+        'parallel or local filesystem (on Perlmutter, $SCRATCH).'
+        % ', '.join(skipped))
+
+
+def estimate_bytes(nframes, bytes_per_frame=12582912):
+    '''Rough spill size for `nframes` exposures.
+
+    The default is measured: round 1 added 41.2 GB across ~3,400 exposures
+    on 1869p121, about 12 MB each. It varies with how much of the frame
+    overlaps the coadd, so treat this as an order of magnitude.
+    '''
+    return nframes * bytes_per_frame
+
 
 
 class R1Store(object):
-    '''Pickle store for round-1 results, one file per exposure.'''
+    '''Chunked pickle store for round-1 results.
 
-    def __init__(self, root=None, prefix='unwise-r1-'):
-        self.dir = tempfile.mkdtemp(prefix=prefix, dir=root or spill_root())
+    Results are appended into a handful of large chunk files rather than
+    written one file per exposure. On a shared parallel filesystem the file
+    count is the binding constraint long before the byte count is: a
+    200,000-exposure pole field would otherwise create 200,000 files, and
+    several of those running at once would exhaust an inode quota that has
+    far less headroom than the space quota. Chunking turns that into a few
+    hundred large sequential writes, which is also what Lustre is fast at.
+
+    A chunk is deleted once every result in it has been consumed. Round 2
+    consumes in the order round 1 produced, so chunks free from the front.
+    '''
+
+    DEFAULT_CHUNK_BYTES = 256 * 1024 * 1024
+
+    def __init__(self, root=None, prefix='unwise-r1-', nframes=None,
+                 chunk_bytes=None):
+        root = root or spill_root()
+        self.root = root
+        self.fstype = filesystem_type(root)
+        self.dir = tempfile.mkdtemp(prefix=prefix, dir=root)
+        self.chunk_bytes = chunk_bytes or (
+            _env_int('UNWISE_SPILL_CHUNK_MB', 256) * 1024 * 1024)
         self.nput = 0
         self.nget = 0
         self.bytes = 0
+        self.peak_bytes = 0
+        self.nchunks = 0
+        # Bytes currently on disk, as opposed to cumulative. Round 2 drops
+        # each result as it consumes it, so this is what has to fit.
+        self.live = 0
+        # key -> (chunk index, offset, length)
+        self._index = {}
+        # chunk index -> number of results still present in it
+        self._chunk_live = {}
+        self._wchunk = None
+        self._wfile = None
+        self._woffset = 0
+        self._readers = {}
+        self.need = estimate_bytes(nframes) if nframes else None
+        self.avail = free_bytes(root)
+        if self.need and self.avail is not None and self.need > self.avail:
+            # Running out of space mid-coadd would waste hours and leave a
+            # partial spill behind, so say so now. Not fatal: the estimate
+            # is rough and the filesystem is shared, so the number moves.
+            print('WARNING: round-1 spill needs about %.1f GB but %s has '
+                  '%.1f GB free. The coadd may fail part way through; '
+                  'point UNWISE_SPILL_DIR somewhere larger.'
+                  % (self.need / 1073741824.0, root,
+                     self.avail / 1073741824.0))
 
-    def path(self, key):
-        return os.path.join(self.dir, '%08d.pkl' % key)
+    def chunk_path(self, idx):
+        return os.path.join(self.dir, 'chunk-%06d.pkl' % idx)
+
+    def _open_write_chunk(self):
+        if self._wfile is None or self._woffset >= self.chunk_bytes:
+            self._close_write_chunk()
+            self._wchunk = self.nchunks
+            self.nchunks += 1
+            self._wfile = open(self.chunk_path(self._wchunk), 'wb')
+            self._woffset = 0
+            self._chunk_live[self._wchunk] = 0
+        return self._wfile
+
+    def _close_write_chunk(self):
+        if self._wfile is not None:
+            self._wfile.close()
+            self._wfile = None
 
     def put(self, key, obj):
-        fn = self.path(key)
-        # Write then rename so a partially written file is never visible as
-        # a complete one, and so a crash leaves nothing loadable.
-        tmp = fn + '.tmp'
-        with open(tmp, 'wb') as f:
-            pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.rename(tmp, fn)
+        blob = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        f = self._open_write_chunk()
+        off = self._woffset
+        f.write(blob)
+        self._woffset += len(blob)
+        self._index[key] = (self._wchunk, off, len(blob))
+        self._chunk_live[self._wchunk] += 1
         self.nput += 1
-        try:
-            self.bytes += os.path.getsize(fn)
-        except OSError:
-            pass
+        self.bytes += len(blob)
+        self.live += len(blob)
+        self.peak_bytes = max(self.peak_bytes, self.live)
+
+    def _reader(self, idx):
+        f = self._readers.get(idx)
+        if f is None:
+            f = open(self.chunk_path(idx), 'rb')
+            # Round 2 walks the chunks in order, so a couple of handles is
+            # all that is ever live; cap it so a random access pattern
+            # cannot leak file descriptors.
+            if len(self._readers) >= 8:
+                _, old = self._readers.popitem()
+                old.close()
+            self._readers[idx] = f
+        return f
 
     def get(self, key):
-        with open(self.path(key), 'rb') as f:
-            obj = pickle.load(f)
+        idx, off, length = self._index[key]
+        if idx == self._wchunk and self._wfile is not None:
+            # The chunk being appended to may hold buffered bytes that the
+            # reader cannot see yet. This has to happen on every read, not
+            # just when the handle is opened, because more is appended
+            # between reads.
+            self._wfile.flush()
+        f = self._reader(idx)
+        f.seek(off)
+        blob = f.read(length)
+        if len(blob) != length:
+            raise IOError('short read from %s: wanted %d bytes at %d, got %d'
+                          % (self.chunk_path(idx), length, off, len(blob)))
         self.nget += 1
-        return obj
+        return pickle.loads(blob)
 
     def drop(self, key):
+        entry = self._index.pop(key, None)
+        if entry is None:
+            return
+        idx, _, length = entry
+        self.live -= length
+        self._chunk_live[idx] -= 1
+        if self._chunk_live[idx] > 0:
+            return
+        # Every result in this chunk has been consumed, so reclaim it. If
+        # it is the chunk still open for appending, close it out first and
+        # let the next put() start a fresh one -- otherwise a fully drained
+        # spill would leave its last chunk behind.
+        if idx == self._wchunk:
+            self._close_write_chunk()
+            self._wchunk = None
+            self._woffset = 0
+        f = self._readers.pop(idx, None)
+        if f is not None:
+            f.close()
+        del self._chunk_live[idx]
         try:
-            os.remove(self.path(key))
+            os.remove(self.chunk_path(idx))
         except OSError as e:
             if e.errno != errno.ENOENT:
                 raise
 
     def close(self):
+        self._close_write_chunk()
+        for f in self._readers.values():
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._readers.clear()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def stats(self):
-        return ('spill: %d written, %d read, %.1f GB on %s'
-                % (self.nput, self.nget, self.bytes / 1073741824.0, self.dir))
+        return ('spill: %d written, %d read, %.1f GB total, %.1f GB peak '
+                'on-disk in %d chunks, %s (%s)'
+                % (self.nput, self.nget, self.bytes / 1073741824.0,
+                   self.peak_bytes / 1073741824.0, self.nchunks,
+                   self.root, self.fstype or 'unknown fs'))
 
 
 class SpilledList(object):

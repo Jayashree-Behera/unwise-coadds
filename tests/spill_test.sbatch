@@ -47,6 +47,8 @@ export CROWDSOURCE_DIR="/pscratch/sd/s/shreeb/shreeb/crowdsource/crowdsource"
 export UNWISE_META_DIR="/global/cfs/cdirs/desi/users/shreeb/WISE/metadata/neo11/"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export MPLBACKEND=Agg
+SPILLDIR=/pscratch/sd/s/shreeb/shreeb/WISE/r1_spill
+mkdir -p "$SPILLDIR"
 export DESTRIPE_TIMING=10
 unset UNWISE_META_CACHE || true
 
@@ -61,9 +63,10 @@ run_one () {
     rm -rf "$out" "$exp"; mkdir -p "$out" "$exp"
     echo "### BEGIN $label (spill=$spill) $(date +%T)"
     local rc=0
-    # Spill to node-local /tmp: it is the fastest filesystem on the node and
-    # nothing here needs to outlive the job.
-    UNWISE_SPILL="$spill" UNWISE_SPILL_DIR=/tmp \
+    # Spill to Lustre, NOT /tmp. Perlmutter compute nodes are diskless, so
+    # /tmp is tmpfs and spilling there would keep every result in RAM while
+    # looking like it had been written out.
+    UNWISE_SPILL="$spill" UNWISE_SPILL_DIR="$SPILLDIR" \
     srun -N1 -n1 -c 256 --job-name="$label" --acctg-freq=task=1 \
         "$PY" -u "$OPT/unwise_coadd.py" \
         --tile "$TILE" --band "$BAND" --outdir "$out" \
@@ -77,7 +80,7 @@ run_one () {
     grep -h "^spill:" "/tmp/sp_${tag}.log" || true
     # Nothing should be left behind in the spill directory.
     local leftover
-    leftover=$(ls -d /tmp/unwise-r1-* 2>/dev/null | wc -l)
+    leftover=$(ls -d "$SPILLDIR"/unwise-r1-* 2>/dev/null | wc -l)
     echo "### leftover spill dirs: $leftover"
 }
 

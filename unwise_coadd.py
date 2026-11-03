@@ -3463,7 +3463,7 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
             # one at a time, so each is written out and released as it
             # arrives. Order is preserved, so the accumulation below sees
             # exactly the sequence mp.map() would have produced.
-            spill_store = r1_spill.R1Store()
+            spill_store = r1_spill.R1Store(nframes=len(WISE))
             info('Round 1: spilling results for %i exposures to %s'
                  % (len(WISE), spill_store.dir))
             rimgs = r1_spill.SpilledList(spill_store)

@@ -157,6 +157,87 @@ def main():
         if r1_spill.should_spill(10 ** 9):
             failures.append('UNWISE_SPILL=0 did not force spilling off')
         os.environ.pop('UNWISE_SPILL')
+
+        # Chunking: results must survive being packed into shared files,
+        # including reads from the chunk still being appended to, and a
+        # chunk must be reclaimed once everything in it is consumed. A tiny
+        # chunk size forces many chunks out of a handful of payloads.
+        store2 = r1_spill.R1Store(root=root, chunk_bytes=4096)
+        spl2 = r1_spill.SpilledList(store2)
+        ref2 = []
+        for i in range(30):
+            p = Payload(i)
+            ref2.append(p)
+            spl2.append(p)
+            # Read back immediately: this hits the chunk currently open for
+            # writing, whose last bytes may still be buffered.
+            if not p.same(spl2[len(spl2) - 1]):
+                failures.append('chunked: readback of just-written %d' % i)
+        if store2.nchunks < 2:
+            failures.append('chunked: expected several chunks, got %d'
+                            % store2.nchunks)
+        agree(ref2, spl2, 'chunked', failures)
+
+        files_before = len([f for f in os.listdir(store2.dir)
+                            if f.startswith('chunk-')])
+        # Drain in order, as round 2 does, and watch chunks get reclaimed.
+        for i in range(len(ref2)):
+            a, b = ref2[i], spl2.pop(0)
+            if not a.same(b):
+                failures.append('chunked: pop(0) payload %d' % i)
+        files_after = len([f for f in os.listdir(store2.dir)
+                           if f.startswith('chunk-')])
+        if files_after >= files_before:
+            failures.append('chunked: chunks not reclaimed (%d -> %d)'
+                            % (files_before, files_after))
+        if store2.live != 0:
+            failures.append('chunked: live bytes %d after full drain'
+                            % store2.live)
+        spl2.close()
+
+        # Random access across chunks, since the HiLo pass and the
+        # accumulation pass each walk the whole list separately.
+        store3 = r1_spill.R1Store(root=root, chunk_bytes=4096)
+        spl3 = r1_spill.SpilledList(store3)
+        ref3 = [Payload(100 + i) for i in range(25)]
+        for p in ref3:
+            spl3.append(p)
+        order = [7, 0, 24, 13, 2, 19, 5, 24, 0, 11]
+        for i in order:
+            if not ref3[i].same(spl3[i]):
+                failures.append('chunked: random access index %d' % i)
+        # Two full sequential passes, as the real code does.
+        for _ in range(2):
+            got = [x.i for x in spl3]
+            if got != [p.i for p in ref3]:
+                failures.append('chunked: repeated full pass diverged')
+        spl3.close()
+
+        # RAM-backed directories must not be chosen silently: on a diskless
+        # node that would keep everything resident while reporting success.
+        if r1_spill.filesystem_type('/') is not None:
+            saved = dict(os.environ)
+            try:
+                for v in ('SCRATCH', 'SLURM_TMPDIR', 'TMPDIR',
+                          'UNWISE_SPILL_DIR'):
+                    os.environ.pop(v, None)
+                ram = None
+                for cand in ('/dev/shm', '/tmp'):
+                    if os.path.isdir(cand) and r1_spill.is_ram_backed(cand):
+                        ram = cand
+                        break
+                if ram is not None:
+                    os.environ['TMPDIR'] = ram
+                    try:
+                        chosen = r1_spill.spill_root()
+                        if r1_spill.is_ram_backed(chosen):
+                            failures.append(
+                                'spill_root() chose RAM-backed %s' % chosen)
+                    except RuntimeError:
+                        pass  # refusing outright is the correct answer too
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

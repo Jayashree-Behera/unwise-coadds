@@ -28,6 +28,8 @@ OUTBASE=/pscratch/sd/s/shreeb/shreeb/WISE/corrected_tiles
 export UNWISE_META_DIR="/global/cfs/cdirs/desi/users/shreeb/WISE/metadata/neo11/"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export MPLBACKEND=Agg
+SPILLDIR=/pscratch/sd/s/shreeb/shreeb/WISE/r1_spill
+mkdir -p "$SPILLDIR"
 unset UNWISE_META_CACHE || true
 
 echo "=== node=$(hostname) tile=$TILE band=w$BAND threads=$THREADS"
@@ -39,7 +41,7 @@ run_one () {
     rm -rf "$out"; mkdir -p "$out"
     echo "### BEGIN $label (spill=$spill) $(date +%T)"
     local rc=0
-    UNWISE_SPILL="$spill" UNWISE_SPILL_DIR=/tmp \
+    UNWISE_SPILL="$spill" UNWISE_SPILL_DIR="$SPILLDIR" \
     srun -N1 -n1 -c 256 --job-name="$label" --acctg-freq=task=1 \
         "$PY" -u "$OPT/unwise_coadd.py" \
         --tile "$TILE" --band "$BAND" --outdir "$out" \
@@ -52,7 +54,7 @@ run_one () {
         tail -40 "/tmp/sm_${tag}.log"
     fi
     grep -h "^spill:\|spilling results" "/tmp/sm_${tag}.log" || echo "(no spill lines)"
-    echo "### leftover spill dirs: $(ls -d /tmp/unwise-r1-* 2>/dev/null | wc -l)"
+    echo "### leftover spill dirs: $(ls -d $SPILLDIR/unwise-r1-* 2>/dev/null | wc -l)"
 }
 
 run_one "MNOSP" "nosp" 0
