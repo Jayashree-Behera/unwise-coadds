@@ -1531,6 +1531,12 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
     nu = 0
     NU = np.count_nonzero(WISE.use)
     failedfiles = []
+    # Frames whose L1b files could not be located. A missing frame is dropped
+    # and the coadd still completes, which is the intended behaviour, but
+    # silently dropping frames means a run that lost thousands of exposures
+    # looks exactly like a clean one. These are tallied and reported below so
+    # the loss is visible in the log without interrupting the run.
+    notfound = []
     # Try to find and read the WCS headers of each WISE frame
     # Locating the three L1b files for a frame and reading the intensity
     # image's WCS header costs ~28 ms of stat() plus ~31 ms of header read,
@@ -1627,6 +1633,7 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
 
         if not found:
             WISE.use[wi] = False
+            notfound.append((WISE.scan_id[wi], WISE.frame_num[wi]))
             print('WARNING: Not found: scan', WISE.scan_id[wi], 'frame',
                   WISE.frame_num[wi], 'band', band)
             continue
@@ -1662,6 +1669,19 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
         pixinrange += (1+e[1]-e[0]) * (1+e[3]-e[2])
         print('Total pixels in coadd space:', pixinrange)
     timing_stop('PHASE_locate')
+
+    if len(notfound):
+        pct = 100. * len(notfound) / max(1, NU)
+        print('WARNING: FRAMES_NOT_FOUND %i of %i (%.1f%%) band w%i -- '
+              'these were dropped; the coadd continues without them'
+              % (len(notfound), NU, pct, band))
+        print('WARNING: FRAMES_NOT_FOUND first missing:',
+              ', '.join('%s/%s' % (s, f) for s, f in notfound[:10]),
+              '...' if len(notfound) > 10 else '')
+        print('WARNING: FRAMES_NOT_FOUND L1b search dirs were:',
+              wdirs[phase_from_scanid(notfound[0][0])], 'and', wdirs['missing'])
+    else:
+        print('All %i frames located.' % NU)
 
     # Now we can make a more informed estimate of memory use.
     if maxmem:
