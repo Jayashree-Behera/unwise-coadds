@@ -3523,6 +3523,11 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         cube = np.zeros((len([rr for rr in rimgs if rr is not None]), H, W),
                         np.float32)
         z = 0
+    # A spilled list hands out a fresh copy on every read, so mutations made
+    # here are discarded unless they are written back. Round 2 reads
+    # rr.included_round1, which is set below, so losing it silently changes
+    # every pixel of the coadd.
+    spilled = isinstance(rimgs, r1_spill.SpilledList)
     t0 = Time()
     for wi,rr in enumerate(rimgs):
         if rr is None:
@@ -3565,6 +3570,10 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         if cube1:
             cube[(z,)+slc] = rr.rimg.astype(np.float32)
             z += 1
+
+        if spilled:
+            # Persist included_round1 (and bgmatch, when enabled) for round 2.
+            rimgs[wi] = rr
             
         # if ps:
         #     # Show the coadd as it's accumulated

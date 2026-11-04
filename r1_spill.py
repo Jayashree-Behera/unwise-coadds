@@ -33,8 +33,20 @@ import pickle
 import shutil
 import tempfile
 
-# Measured: round 1 added 41.2 GB across ~3,400 exposures on 1869p121.
+# Two different per-exposure sizes, because they measure different things
+# and conflating them sets the threshold wrong by a factor of four.
+#
+# What a held result costs in RAM: round 1 added 41.2 GB across ~3,400
+# exposures on 1869p121. That is the figure the spill threshold must use,
+# since allocator overhead and worker copies are real memory the OOM killer
+# counts.
 BYTES_PER_FRAME = 12 * 1024 * 1024
+
+# What a result costs on disk: measured directly at 9.0 GB for 2,974
+# exposures on 1497p015, about 3.1 MB each -- a pickled float32 array is
+# close to its raw bytes, with none of the in-memory overhead. Rounded up
+# for fields whose frames overlap the coadd more.
+BYTES_PER_FRAME_DISK = 4 * 1024 * 1024
 
 # Only used when the available memory cannot be determined. A 500 GB node
 # cannot hold round 1 for much beyond this, so it is deliberately far below
@@ -208,11 +220,12 @@ def spill_root():
         % ', '.join(skipped))
 
 
-def estimate_bytes(nframes, bytes_per_frame=BYTES_PER_FRAME):
-    '''Rough spill size for `nframes` exposures.
+def estimate_bytes(nframes, bytes_per_frame=BYTES_PER_FRAME_DISK):
+    '''Rough on-disk spill size for `nframes` exposures.
 
-    Measured at about 12 MB each, but it varies with how much of the frame
-    overlaps the coadd, so treat this as an order of magnitude.
+    Peak disk, not cumulative: round 1's write-back supersedes each result
+    once, but the old copy's chunk is reclaimed, so what has to fit is one
+    copy of everything.
     '''
     return nframes * bytes_per_frame
 

@@ -213,6 +213,39 @@ def main():
                 failures.append('chunked: repeated full pass diverged')
         spl3.close()
 
+        # Mutating an element in place does NOT persist through a spilled
+        # list, because reads return a fresh copy. This is the bug that made
+        # the first spilled coadd differ in 4,176,605 of 4,194,304 pixels:
+        # round 1 set rr.included_round1 = True while iterating and round 2
+        # read it back, so the flag silently vanished. Callers must write the
+        # object back. Pinned here so the contract is explicit rather than
+        # discovered again on a real coadd.
+        store4 = r1_spill.R1Store(root=root, chunk_bytes=4096)
+        spl4 = r1_spill.SpilledList(store4)
+        for i in range(5):
+            p = Payload(i)
+            p.included_round1 = False
+            spl4.append(p)
+        for i, p in enumerate(spl4):
+            p.included_round1 = True  # lost: p is a copy
+        if any(p.included_round1 for p in spl4):
+            failures.append('mutation persisted without write-back; the '
+                            'write-back in _coadd_wise_round1 may now be '
+                            'redundant, or this test is wrong')
+        # With the write-back the pipeline performs, it must stick.
+        for i in range(len(spl4)):
+            p = spl4[i]
+            p.included_round1 = True
+            spl4[i] = p
+        if not all(p.included_round1 for p in spl4):
+            failures.append('write-back did not persist the mutation')
+        # Re-writing every entry must not leak disk space: the superseded
+        # copies have to be reclaimed, or a pole field would need twice the
+        # scratch it was sized for.
+        if store4.live > 2 * sum(1 for _ in spl4) * 2000:
+            failures.append('write-back leaked disk: live=%d' % store4.live)
+        spl4.close()
+
         # RAM-backed directories must not be chosen silently: on a diskless
         # node that would keep everything resident while reporting success.
         if r1_spill.filesystem_type('/') is not None:
