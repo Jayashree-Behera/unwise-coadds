@@ -259,7 +259,10 @@ def _load_model_tile(coadd_id, model_dir, band_num, ra, dec):
     with _stage('model_read'):
         ext_model = fitsio.read(model_path, ext=1)
         ext_sky = fitsio.read(model_path, ext=2)
-    stars_nanomag = ext_model.astype(np.float64) - ext_sky.astype(np.float64)
+    stars_nanomag = (np.squeeze(ext_model).astype(np.float64) - np.squeeze(ext_sky).astype(np.float64))
+    if stars_nanomag.ndim != 2:
+        raise ValueError('model %s has shape %s, expected 2-D'
+                         % (model_path, stars_nanomag.shape))
     return stars_nanomag, get_coadd_tile_wcs(ra, dec)
 
 
@@ -484,7 +487,7 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     return work, star_mask | unwise_mask, bright_locs, rms_flag, coherent_excess
 
 
-def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None, hp_sigma=20):
+def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None, hp_sigma=10):
     """
     Lane correction only: removes stripes pattern per 64-pixel channel.
     W1: collapses across 64 columns per channel -> corrects along rows
@@ -525,7 +528,7 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None, hp_si
             pattern = np.interp(x, x[~sparse_mask], pattern[~sparse_mask])
         else:
             pattern = np.nan_to_num(pattern, nan=0.0)
-        cc = gaussian_filter1d(pattern, sigma=smooth_sigma)
+        cc = pattern #gaussian_filter1d(pattern, sigma=smooth_sigma)
 
         cc_highpass = cc - gaussian_filter1d(cc, sigma=hp_sigma)
         cc_highpass[sparse_mask] = 0.0  # no correction at sparse position
