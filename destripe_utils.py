@@ -487,7 +487,7 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     return work, star_mask | unwise_mask, bright_locs, rms_flag, coherent_excess
 
 
-def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None, hp_sigma=10):
+def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
     """
     Lane correction only: removes stripes pattern per 64-pixel channel.
     W1: collapses across 64 columns per channel -> corrects along rows
@@ -501,6 +501,7 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None, hp_si
     lane_width = 64
     n_lanes = 16
     smooth_sigma = 3.0
+    hp_sigma = 20
     short_axis = 1 if band == 1 else 0
 
     for i in range(n_lanes):
