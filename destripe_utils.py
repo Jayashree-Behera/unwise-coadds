@@ -148,7 +148,7 @@ _BIGOBJ_DILATION = 6
 # cards (by save_corrected_exposure) and as unwise_coadd.py WISE-table columns
 # (lower-cased) when --destripe is active.
 STATS_KEYS = ["BGSTAT", "BGWRANGE", "BGMASKF", "BGSKYMED", "BGSKYRNG",
-              "BGLANEAM", "BGCOVF", "BGCHOFF"]
+              "BGLANEAM", "BGCOVF"]
 _SENTINEL = -999.0   # FITS headers cannot hold NaN
 
 # Stamped into saved corrected exposures as UNW_DSTV, and required to match
@@ -543,75 +543,12 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
     return output
 
 
-def apply_channel_offset_correction(work_res, flat_residual, band,
-                                    min_valid_frac=0.2, max_offset=None):
-    """
-    Remove a constant offset per 64-pixel readout channel.
-
-    apply_lane_correction high-passes along each lane, which also discards
-    that lane's mean, and estimate_sky fits a smooth surface that cannot
-    follow sharp channel edges. The per-channel DC level therefore survives
-    both stages and shows up as 64-pixel banding in the residual.
-
-    work_res      -- star-masked residual (post lane correction), for ESTIMATING
-    flat_residual -- unmasked residual (post lane correction), correction APPLIED here
-
-    Offsets are forced to sum to zero, so the frame's overall level -- which
-    the coadd's sky subtraction and background matching depend on -- is left
-    alone and only the relative channel-to-channel pattern is removed.
-
-    Returns (corrected, offsets).
-    """
-    output = flat_residual.copy()
-    lane_width = 64
-    n_lanes = 16
-    offsets = np.zeros(n_lanes)
-    npix = np.zeros(n_lanes)
-    valid = np.zeros(n_lanes, dtype=bool)
-    long_axis_len = work_res.shape[0 if band == 1 else 1]
-
-    for i in range(n_lanes):
-        s = i * lane_width
-        e = min((i + 1) * lane_width, 1016)
-        slc = (slice(None), slice(s, e)) if band == 1 else (slice(s, e), slice(None))
-        npix[i] = (e - s) * long_axis_len
-        vals = work_res[slc]
-        vals = vals[np.isfinite(vals)]
-        # A channel dominated by a large extended source is exactly the case
-        # the median cannot survive, so require most of it to be usable.
-        if vals.size < min_valid_frac * npix[i]:
-            continue
-        offsets[i] = np.median(vals)
-        valid[i] = True
-
-    if valid.sum() < 2:
-        return output, np.zeros(n_lanes)
-
-    offsets[~valid] = 0.0
-    # Weight by channel area, not channel count: 1016 = 15*64 + 56, so the
-    # last channel is narrower and an unweighted mean would still shift the
-    # frame's overall level.
-    offsets[valid] -= (np.sum(offsets[valid] * npix[valid]) / np.sum(npix[valid]))
-    if max_offset is not None:
-        offsets = np.clip(offsets, -max_offset, max_offset)
-
-    for i in range(n_lanes):
-        if not valid[i]:
-            continue
-        s = i * lane_width
-        e = min((i + 1) * lane_width, 1016)
-        slc = (slice(None), slice(s, e)) if band == 1 else (slice(s, e), slice(None))
-        output[slc] -= offsets[i]
-    return output, offsets
-
-
 def _fin(x):
     x = float(x)
     return x if np.isfinite(x) else _SENTINEL
 
 
-def _collect_stats(status, weight, work_res=None, sky_map=None, lane_corr=None, work_range=np.nan,
-                   ch_offsets=None):
+def _collect_stats(status, weight, work_res=None, sky_map=None, lane_corr=None, work_range=np.nan):
     """Per-exposure summary numbers, header-safe."""
     return {
         "BGSTAT": status,                                              # OK / NOPROJ / BIGSKY
@@ -622,7 +559,6 @@ def _collect_stats(status, weight, work_res=None, sky_map=None, lane_corr=None, 
                     if sky_map is not None else _SENTINEL,             # sky gradient [DN]
         "BGLANEAM": _fin(np.nanstd(lane_corr)) if lane_corr is not None else _SENTINEL,  # applied stripe amplitude [DN]
         "BGCOVF": _fin((weight > 0).mean()) if weight is not None else _SENTINEL,        # coadd model coverage
-        "BGCHOFF": _fin(np.std(ch_offsets)) if ch_offsets is not None else _SENTINEL,    # channel offset spread [DN]
     }
 
 
@@ -634,7 +570,7 @@ def failed_stats():
 def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
                     model_dir, band_num, release,
                     star_dn_threshold=30.0, dilation_iters=4, unwise_dilation_iters=1,
-                    sky_gradient_limit=300.0, correct_channels=False):
+                    sky_gradient_limit=300.0):
     """
     Correct one full L1b frame already loaded in memory (no file I/O for the
     frame itself -- the caller, unwise_coadd.py's round 1, has already read
@@ -701,22 +637,12 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     with _stage('lane'):
         corr_work_res = apply_lane_correction(work_res, flat_residual, band_num, unwise_mask)
 
-    ch_offsets = None
-    if correct_channels:
-        # Estimate from the lane-corrected residual under the same mask that
-        # work_res used, and apply to the unmasked lane-corrected residual.
-        with _stage('chan'):
-            masked_corr = np.where(np.isfinite(work_res), corr_work_res, np.nan)
-            corr_work_res, ch_offsets = apply_channel_offset_correction(
-                masked_corr, corr_work_res, band_num)
-
     corrected = corr_work_res + stars_dn + sky_map
 
     nan_mask = ~np.isfinite(corrected)
     corrected[nan_mask] = fullimg[nan_mask]
 
-    stats = _collect_stats("OK", weight, work_res, sky_map, flat_residual - corr_work_res, work_range,
-                           ch_offsets=ch_offsets)
+    stats = _collect_stats("OK", weight, work_res, sky_map, flat_residual - corr_work_res, work_range)
     _maybe_report_timing()
     return corrected.astype(fullimg.dtype), stats
 
@@ -730,27 +656,23 @@ def corrected_frame_path(savedir, intfn):
     return os.path.join(savedir, scan_id[-2:], scan_id, frame_dir, base)
 
 
-def save_corrected_exposure(corrected_exposure, hdr_exp, output_path, stats=None,
-                            correct_channels=False):
+def save_corrected_exposure(corrected_exposure, hdr_exp, output_path, stats=None):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     if stats is not None:
         for k, v in stats.items():
             hdr_exp.add_record({"name": k, "value": v})
     hdr_exp.add_record({"name": "UNW_DSTV", "value": DESTRIPE_VERSION,
                         "comment": "unWISE stripe-correction version"})
-    hdr_exp.add_record({"name": "UNW_DSTC", "value": bool(correct_channels),
-                        "comment": "per-channel offset correction applied?"})
     tmp = f"{output_path}.{os.uname().nodename}.{os.getpid()}.tmp"
     fitsio.write(tmp, corrected_exposure.astype(np.float32), header=hdr_exp, clobber=True)
     os.replace(tmp, output_path)
 
 
-def load_corrected_exposure(path, shape=None, correct_channels=False):
+def load_corrected_exposure(path, shape=None):
     """
     Read back a corrected exposure written by save_corrected_exposure, for use
     as a cache entry. Returns (image, stats), or None if the file is absent,
-    unreadable, the wrong shape, was not written by DESTRIPE_VERSION, or was
-    corrected with a different --destripe-channels setting.
+    unreadable, the wrong shape, or was not written by DESTRIPE_VERSION.
 
     The correction depends only on per-frame inputs, so a cached frame is valid
     for any tile. Returning None simply means "recompute", so every failure
@@ -762,8 +684,6 @@ def load_corrected_exposure(path, shape=None, correct_channels=False):
         return None
     try:
         if int(hdr["UNW_DSTV"]) != DESTRIPE_VERSION:
-            return None
-        if bool(hdr["UNW_DSTC"]) != bool(correct_channels):
             return None
         if shape is not None and img.shape != shape:
             return None

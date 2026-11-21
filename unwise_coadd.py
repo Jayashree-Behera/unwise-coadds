@@ -3141,7 +3141,7 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
             # point of use (not via a path resolved earlier) and fall through
             # to recomputing if anything at all goes wrong.
             cached = destripe_utils.load_corrected_exposure(
-                ofn, shape=fullimg.shape, correct_channels=destripe_ctx[4])
+                ofn, shape=fullimg.shape)
             if cached is not None:
                 debug('Destripe: cached', ofn)
                 return cached
@@ -3151,13 +3151,12 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
     fullgood[np.logical_not(np.isfinite(fullimg))] = False
     fullgood[np.logical_not(np.isfinite(fullunc))] = False
 
-    atlas_data, model_dir, release, destripe_band, correct_channels = destripe_ctx
+    atlas_data, model_dir, release, destripe_band = destripe_ctx
     t0 = Time()
     try:
         corrected, stats = destripe_utils.destripe_frame(
             fullimg, fullgood, wcs, zp, float(ihdr['CRVAL1']), float(ihdr['CRVAL2']),
-            atlas_data, model_dir, destripe_band, release,
-            correct_channels=correct_channels)
+            atlas_data, model_dir, destripe_band, release)
     except Exception:
         import traceback
         print('WARNING: stripe correction failed; using uncorrected frame', intfn)
@@ -3169,8 +3168,7 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
         # Only 'OK' frames are actually modified, so only those are worth
         # saving; 'NOPROJ'/'BIGSKY' frames bail out early and are cheap to redo.
         if destripe_force or not os.path.exists(ofn):
-            destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats,
-                                                   correct_channels=correct_channels)
+            destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats)
             debug('Wrote', ofn)
     return corrected, stats
 
@@ -3714,7 +3712,7 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
     r1_coadd = FirstRoundCoadd(coimg, cow, coppstd, coimgsq, con1)
     return rimgs, r1_coadd, rstats, cube
 
-def get_destripe_context(band, model_dir, release, atlas_path, correct_channels=False):
+def get_destripe_context(band, model_dir, release, atlas_path):
     '''
     Set up the inputs for the L1b stripe correction (--destripe): the atlas
     tile table (coadd_id, ra, dec) and the model/mask directories.
@@ -3730,7 +3728,7 @@ def get_destripe_context(band, model_dir, release, atlas_path, correct_channels=
     if not os.path.exists(atlas_path):
         raise RuntimeError('--destripe-atlas does not exist: %s' % atlas_path)
     atlas_data = fitsio.read(atlas_path)
-    return (atlas_data, model_dir, release, band, correct_channels)
+    return (atlas_data, model_dir, release, band)
 
 def main():
     import argparse
@@ -3873,10 +3871,6 @@ def main():
                       nargs='?', const='', default=None, metavar='DIR',
                       help=('For --destripe: also write the stripe-corrected L1b intensity images, '
                             'to DIR (default: <outdir>/corrected-frames)'))
-    parser.add_argument('--destripe-channels', dest='destripe_channels', action='store_true',
-                      default=False,
-                      help=('For --destripe: also remove a constant offset per 64-pixel readout '
-                            'channel, after the row-level correction'))
     parser.add_argument('--destripe-cache', dest='destripe_cache', action='store_true',
                       default=False,
                       help=('For --save-corrected-images: reuse already-saved corrected frames '
@@ -3926,8 +3920,7 @@ def main():
             parser.error('--destripe requires --destripe-model-dir, '
                          '--destripe-release, and --destripe-atlas')
         destripe_ctx = get_destripe_context(opt.band or 1, opt.destripe_model_dir,
-                                            opt.destripe_release, opt.destripe_atlas,
-                                            correct_channels=opt.destripe_channels)
+                                            opt.destripe_release, opt.destripe_atlas)
         if opt.save_corrected_images is not None:
             destripe_save_dir = (opt.save_corrected_images or
                                  os.path.join(opt.outdir, 'corrected-frames'))
@@ -3938,8 +3931,6 @@ def main():
                   '(overwriting existing ones)' if destripe_force else '')
     elif opt.save_corrected_images is not None:
         parser.error('--save-corrected-images requires --destripe')
-    if opt.destripe_channels and not opt.destripe:
-        parser.error('--destripe-channels requires --destripe')
     if (opt.destripe_cache or opt.force_bg) and destripe_save_dir is None:
         parser.error('--destripe-cache / --force-bg require --save-corrected-images')
 
@@ -4053,7 +4044,7 @@ def main():
                     # main(), not passed through to one_coadd()
                     'destripe', 'destripe_model_dir', 'destripe_release',
                     'destripe_atlas', 'save_corrected_images', 'destripe_cache',
-                    'destripe_channels', 'force_bg']:
+                    'force_bg']:
             kwargs.pop(key)
 
         orig_name = tile.coadd_id
