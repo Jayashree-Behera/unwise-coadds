@@ -15,6 +15,7 @@ files for its own purposes).
 """
 import os
 import sys
+import threading
 import numpy as np
 import fitsio
 
@@ -22,13 +23,25 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 from astropy.stats import sigma_clipped_stats, mad_std
 from astropy.convolution import convolve, Box2DKernel
+from astropy.utils.exceptions import AstropyUserWarning
 
 from astrometry.util.resample import resample_with_wcs, OverlapError
+import astrometry.util.util as _an_util
 
-from scipy.ndimage import binary_dilation, gaussian_filter1d, gaussian_filter, label
+from scipy.ndimage import (gaussian_filter1d, gaussian_filter, label,
+                           maximum_filter, minimum_filter)
 from scipy.fft import next_fast_len, rfft, irfft
 
 from functools import lru_cache
+import warnings
+
+try:
+    # Optional C accelerator; build with
+    #     python setup_patch.py build_ext --inplace
+    # Without it astropy is used, with identical results.
+    from _destripe_c import convolve_nan_interp as _convolve_nan_interp_c
+except ImportError:
+    _convolve_nan_interp_c = None
 
 from unwise_utils import get_coadd_tile_wcs, zeropointToScale
 
@@ -233,24 +246,49 @@ def get_overlapping_coadds(exp_ra, exp_dec, atlas_data, margin_deg=1.7, overlap_
     if overlap_only and len(matched) > 0:
         # Conservative geometric overlap test: drops tiles within the radial
         # margin that can't actually overlap this exposure, so
-        # project_coadd_onto_exposure/project_unwisemask_onto_exposure don't
-        # waste a resample_with_wcs call (and OverlapError) on them.
+        # _resample_tile doesn't waste a resample_with_wcs call (and
+        # OverlapError) on them.
         keep = exposure_overlaps_tile(exp_ra, exp_dec,
                                       matched['CRVAL'][:, 0], matched['CRVAL'][:, 1])
         matched = matched[keep]
     return [cid.strip() for cid in matched['COADD_ID']]
 
 
-@lru_cache(maxsize=12)
-def _load_model_tile(coadd_id, model_dir, band_num, ra, dec):
-    """
-    Cache a tile's star model + canonical WCS per worker process -- every
-    exposure overlapping a tile would otherwise re-read the same files
-    repeatedly.
+class _F32NoCopy(np.ndarray):
+    """A float32 view whose astype(float32) returns itself.
 
-    The WCS comes from get_coadd_tile_wcs(ra, dec) -- analytically, from the
-    atlas table -- not from the model file's header (see _atlas_radec_map).
+    resample_with_wcs passes `lim.astype(np.float32)` for every input image
+    to the interpolator, i.e. a fresh full-tile copy on every call. Cached
+    tile images are already float32, so that copy changes nothing but costs
+    a 16 MB memcpy per image per exposure.
     """
+    def astype(self, dtype, *args, **kwargs):
+        if np.dtype(dtype) == self.dtype:
+            return self
+        return np.ndarray.astype(self, dtype, *args, **kwargs)
+
+
+# lanczos3_interpolate reads a (2*3+1) x (2*3+1) footprint, clamped at the
+# image edges.
+_LANCZOS_FOOTPRINT = 7
+
+
+def _mask_footprint_state(group):
+    """Per tile pixel, 0/1 if every pixel in the Lanczos-3 footprint around
+    it is 0/1, else 2. A uniform footprint makes the interpolated value a
+    weighted sum of zeros (exactly +-0) or of ones (~1), so `> 0.5` is known
+    without interpolating. mode='nearest' covers exactly the edge-clamped
+    pixels lanczos3_interpolate reads."""
+    u8 = group.view(np.uint8)
+    hi = maximum_filter(u8, size=_LANCZOS_FOOTPRINT, mode='nearest')
+    lo = minimum_filter(u8, size=_LANCZOS_FOOTPRINT, mode='nearest')
+    state = np.full(group.shape, 2, np.uint8)
+    state[hi == 0] = 0
+    state[lo == 1] = 1
+    return state
+
+
+def _read_model_tile(coadd_id, model_dir, band_num):
     model_path = os.path.join(model_dir, f"{coadd_id}.{band_num}.mod.fits")
     if not os.path.exists(model_path):
         return None
@@ -263,31 +301,12 @@ def _load_model_tile(coadd_id, model_dir, band_num, ra, dec):
     if stars_nanomag.ndim != 2:
         raise ValueError('model %s has shape %s, expected 2-D'
                          % (model_path, stars_nanomag.shape))
-    return stars_nanomag, get_coadd_tile_wcs(ra, dec)
+    # resample_with_wcs interpolates in float32 anyway; casting once here is
+    # the same cast it would do on every call.
+    return np.ascontiguousarray(stars_nanomag.astype(np.float32)).view(_F32NoCopy)
 
 
-def project_coadd_onto_exposure(coadd_id, model_dir, wcs_exp, shape_out, band_num, atlas_data):
-    ra, dec = _atlas_radec_map(atlas_data)[coadd_id]
-    cached = _load_model_tile(coadd_id, model_dir, band_num, ra, dec)
-    if cached is None:
-        print(f"  [destripe] model not found: {os.path.join(model_dir, coadd_id + '.' + str(band_num) + '.mod.fits')}")
-        return None
-    stars_nanomag, wcs_mod = cached
-
-    try:
-        with _stage('model_resample'):
-            Yo, Xo, Yi, Xi, rims = resample_with_wcs(wcs_exp, wcs_mod, [stars_nanomag], 3)
-    except OverlapError:
-        return None
-
-    stars_proj = np.full(shape_out, np.nan, dtype=np.float64)
-    stars_proj[Yo, Xo] = np.asarray(rims[0], dtype=np.float64)
-    return stars_proj
-
-
-@lru_cache(maxsize=12)
-def _load_unwise_mask_tile(coadd_id, release, ra, dec):
-    """Cache a tile's artifact mask groups + canonical WCS per worker process (see _load_model_tile)."""
+def _read_mask_tile(coadd_id, release):
     msk_path = (
         f"/global/cfs/cdirs/cosmo/work/wise/outputs/merge/{release}/fulldepth/"
         f"{coadd_id[:3]}/{coadd_id}/unwise-{coadd_id}-msk.fits.gz"
@@ -301,57 +320,145 @@ def _load_unwise_mask_tile(coadd_id, release, ra, dec):
 
     # Build the three group masks as clean booleans BEFORE reprojection,
     # so the float32 cast below carries only exact 0.0/1.0 values
-    psf_bool = ((msk_data & _PSF_BITS) != 0).astype(np.float32)
-    galaxy_bool = ((msk_data & _GALAXY_BIT) != 0).astype(np.float32)
-    bigobj_bool = ((msk_data & _BIGOBJ_BIT) != 0).astype(np.float32)
-    return psf_bool, galaxy_bool, bigobj_bool, get_coadd_tile_wcs(ra, dec)
+    groups = [(msk_data & bits) != 0 for bits in (_PSF_BITS, _GALAXY_BIT, _BIGOBJ_BIT)]
+    images = [g.astype(np.float32).view(_F32NoCopy) for g in groups]
+    # all three footprint states packed 2 bits each, so one gather serves all
+    state = np.zeros(msk_data.shape, np.uint8)
+    for k, g in enumerate(groups):
+        state |= _mask_footprint_state(g) << (2 * k)
+    return images, state
 
 
-def project_unwisemask_onto_exposure(coadd_id, release, wcs_exp, shape_out, atlas_data):
-    ra, dec = _atlas_radec_map(atlas_data)[coadd_id]
-    cached = _load_unwise_mask_tile(coadd_id, release, ra, dec)
-    if cached is None:
-        return None
-    psf_bool, galaxy_bool, bigobj_bool, wcs_mod = cached
+@lru_cache(maxsize=12)
+def _load_tile(coadd_id, model_dir, band_num, release, ra, dec):
+    """
+    Cache a tile's star model, artifact mask groups and canonical WCS per
+    worker process -- every exposure overlapping a tile would otherwise
+    re-read the same files repeatedly. Either part may be None if missing.
 
+    The WCS comes from get_coadd_tile_wcs(ra, dec) -- analytically, from the
+    atlas table -- not from a file header (see _atlas_radec_map).
+    """
+    return (_read_model_tile(coadd_id, model_dir, band_num),
+            _read_mask_tile(coadd_id, release),
+            get_coadd_tile_wcs(ra, dec))
+
+
+_real_lanczos3 = _an_util.lanczos3_interpolate
+_lanczos_local = threading.local()
+
+
+def _lanczos3_dispatch(ixi, iyi, dx, dy, laccs, limages):
+    fn = getattr(_lanczos_local, 'fn', None)
+    if fn is None:
+        return _real_lanczos3(ixi, iyi, dx, dy, laccs, limages)
+    return fn(ixi, iyi, dx, dy, laccs, limages)
+
+
+def _resample_tile(wcs_exp, wcs_mod, model, masks):
+    """
+    One resample_with_wcs call for a tile's model and its three mask groups;
+    they share the tile WCS, so the pixel mapping is computed once.
+
+    The model is Lanczos-interpolated as before. Each mask group only needs
+    `interpolated > 0.5`, so pixels with a uniform footprint are decided from
+    _mask_footprint_state and the interpolator runs only on the rest, giving
+    the same booleans as interpolating everything.
+
+    Returns (Yo, Xo, model_values or None, [psf, galaxy, bigobj] bools or None).
+    """
+    images = [] if model is None else [model]
+    if masks is not None:
+        images += masks[0]
+    out = {}
+
+    def interp(ixi, iyi, dx, dy, laccs, limages):
+        if model is not None:
+            _real_lanczos3(ixi, iyi, dx, dy, laccs[:1], limages[:1])
+        if masks is None:
+            out['masks'] = None
+            return
+        state = masks[1].reshape(-1)[iyi.astype(np.intp) * masks[1].shape[1] + ixi]
+        bools = []
+        for k, img in enumerate(masks[0]):
+            s = (state >> (2 * k)) & 3
+            b = s == 1
+            mixed = np.flatnonzero(s == 2)
+            if len(mixed):
+                acc = np.zeros(len(mixed), np.float32)
+                _real_lanczos3(ixi[mixed], iyi[mixed], dx[mixed], dy[mixed], [acc], [img])
+                b[mixed] = acc > 0.5
+            bools.append(b)
+        out['masks'] = bools
+
+    _an_util.lanczos3_interpolate = _lanczos3_dispatch
+    _lanczos_local.fn = interp
     try:
-        with _stage('mask_resample'):
-            Yo, Xo, Yi, Xi, rims = resample_with_wcs(
-                wcs_exp, wcs_mod, [psf_bool, galaxy_bool, bigobj_bool], 0
-            )
-    except OverlapError:
-        return None
-
-    psf_proj = np.zeros(shape_out, dtype=bool)
-    galaxy_proj = np.zeros(shape_out, dtype=bool)
-    bigobj_proj = np.zeros(shape_out, dtype=bool)
-    psf_proj[Yo, Xo] = np.asarray(rims[0], dtype=np.float32) > 0.5
-    galaxy_proj[Yo, Xo] = np.asarray(rims[1], dtype=np.float32) > 0.5
-    bigobj_proj[Yo, Xo] = np.asarray(rims[2], dtype=np.float32) > 0.5
-
-    return psf_proj, galaxy_proj, bigobj_proj
+        Yo, Xo, Yi, Xi, rims = resample_with_wcs(wcs_exp, wcs_mod, images, 3)
+    finally:
+        _lanczos_local.fn = None
+    if 'masks' not in out:
+        raise RuntimeError('resample_with_wcs no longer calls lanczos3_interpolate')
+    return Yo, Xo, (rims[0] if model is not None else None), out['masks']
 
 
-def get_unwisemask_for_exposure(coadd_ids, release, wcs_exp, shape_out, atlas_data):
-    psf_combined = np.zeros(shape_out, dtype=bool)
-    galaxy_combined = np.zeros(shape_out, dtype=bool)
-    bigobj_combined = np.zeros(shape_out, dtype=bool)
+def _dilate(mask, iterations):
+    """binary_dilation(mask, iterations=iterations) with its default
+    (4-connected cross) structure, as shifted ORs."""
+    out = np.array(mask, dtype=bool)
+    for _ in range(iterations):
+        if not out.any():
+            break
+        prev = out.copy()
+        out[1:] |= prev[:-1]
+        out[:-1] |= prev[1:]
+        out[:, 1:] |= prev[:, :-1]
+        out[:, :-1] |= prev[:, 1:]
+    return out
 
+
+def project_tiles_onto_exposure(coadd_ids, model_dir, band_num, release, wcs_exp, shape_out, atlas_data):
+    """
+    Average projected star model and dilated artifact mask over all
+    overlapping tiles. Returns (sum_stars, weight, unwise_flagged).
+    """
+    sum_stars = np.zeros(shape_out, dtype=np.float64)
+    weight = np.zeros(shape_out, dtype=np.float64)
+    groups = [np.zeros(shape_out, dtype=bool) for _ in range(3)]
+
+    radec = _atlas_radec_map(atlas_data)
     for coadd_id in coadd_ids:
-        result = project_unwisemask_onto_exposure(coadd_id, release, wcs_exp, shape_out, atlas_data)
-        if result is None:
+        ra, dec = radec[coadd_id]
+        model, masks, wcs_mod = _load_tile(coadd_id, model_dir, band_num, release, ra, dec)
+        if model is None:
+            print(f"  [destripe] model not found: {os.path.join(model_dir, coadd_id + '.' + str(band_num) + '.mod.fits')}")
+            if masks is None:
+                continue
+        try:
+            with _stage('resample'):
+                Yo, Xo, vals, bools = _resample_tile(wcs_exp, wcs_mod, model, masks)
+        except OverlapError:
             continue
-        psf_proj, galaxy_proj, bigobj_proj = result
-        psf_combined |= psf_proj
-        galaxy_combined |= galaxy_proj
-        bigobj_combined |= bigobj_proj
+        flat = Yo.astype(np.intp) * shape_out[1] + Xo    # (Yo, Xo) pairs are unique
+        if vals is not None:
+            vals = np.asarray(vals, dtype=np.float64)
+            ok = np.isfinite(vals)
+            if not ok.all():
+                flat_ok, vals = flat[ok], vals[ok]
+            else:
+                flat_ok = flat
+            sum_stars.reshape(-1)[flat_ok] += vals
+            weight.reshape(-1)[flat_ok] += 1.0
+        if bools is not None:
+            for g, b in zip(groups, bools):
+                g.reshape(-1)[flat[b]] = True
 
-    combined = (
-        binary_dilation(psf_combined, iterations=_PSF_DILATION) |
-        binary_dilation(galaxy_combined, iterations=_GALAXY_DILATION) |
-        binary_dilation(bigobj_combined, iterations=_BIGOBJ_DILATION)
+    unwise_flagged = (
+        _dilate(groups[0], _PSF_DILATION) |
+        _dilate(groups[1], _GALAXY_DILATION) |
+        _dilate(groups[2], _BIGOBJ_DILATION)
     )
-    return combined
+    return sum_stars, weight, unwise_flagged
 
 
 def estimate_sky(residual, goodmask, star_mask, unwise_mask, npix=100):
@@ -399,17 +506,47 @@ def _smooth(a, sigma, truncate=4.0, min_fft_sigma=8.0):
     kern = np.exp(-0.5 / (sigma * sigma) * x * x)
     kern /= kern.sum()
 
-    out = a.astype(np.float64, copy=True)
+    out = np.asarray(a, dtype=np.float64)
     for axis in (0, 1):
         out = np.moveaxis(out, axis, -1)
         n = out.shape[-1]
-        padded = np.pad(out, [(0, 0)] * (out.ndim - 1) + [(radius, radius)],
-                        mode='symmetric')
-        length = next_fast_len(padded.shape[-1] + kern.size - 1)
-        spec = rfft(padded, length, axis=-1) * rfft(kern, length)
+        length = next_fast_len(n + 2 * radius + kern.size - 1)
+        # symmetric padding (as np.pad mode='symmetric') written straight into
+        # the zero-filled transform buffer rfft(padded, length) would build
+        buf = np.zeros(out.shape[:-1] + (length,))
+        if radius <= n:
+            buf[..., radius:radius + n] = out
+            buf[..., :radius] = out[..., radius - 1::-1] if radius else out[..., :0]
+            buf[..., radius + n:n + 2 * radius] = out[..., :n - radius - 1:-1] if n > radius else out[..., ::-1]
+        else:
+            buf[..., :n + 2 * radius] = np.pad(
+                out, [(0, 0)] * (out.ndim - 1) + [(radius, radius)], mode='symmetric')
+        spec = rfft(buf, axis=-1)
+        spec *= rfft(kern, length)
         out = np.moveaxis(irfft(spec, length, axis=-1)[..., 2 * radius:2 * radius + n],
                           -1, axis)
     return out
+
+
+def _box_convolve(work):
+    """convolve(work, Box2DKernel(4), nan_treatment='interpolate',
+    boundary='fill', fill_value=np.nan, preserve_nan=False), through the C
+    accelerator when the input takes astropy's NaN-interpolating path."""
+    kernel = Box2DKernel(4)
+    if (_convolve_nan_interp_c is None or work.dtype != np.float64
+            or work.ndim != 2 or not np.isnan(work.sum())):
+        return convolve(work, kernel, nan_treatment='interpolate', boundary='fill',
+                        fill_value=np.nan, preserve_nan=False)
+    result = _convolve_nan_interp_c(work, kernel.array)
+    if np.isnan(result.sum()):
+        warnings.warn(
+            "nan_treatment='interpolate', however, NaN values detected "
+            "post convolution. A contiguous region of NaN values, larger "
+            "than the kernel size, are present in the input array. "
+            "Increase the kernel size to avoid this.",
+            AstropyUserWarning,
+        )
+    return result
 
 
 def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0, rms_fwhm=100, rms_threshold=3):
@@ -429,11 +566,11 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     center = np.median(good)
     sigma = mad_std(good)
     bright_locs = np.abs(work - center) > k_sigma * sigma
-    bright_mask = binary_dilation(bright_locs, iterations=2)
+    bright_mask = _dilate(bright_locs, 2)
     work[bright_mask] = np.nan
 
     # # Gaussian filter on work
-    work_rms = convolve(work, Box2DKernel(4), nan_treatment='interpolate', boundary='fill', fill_value=np.nan, preserve_nan=False)
+    work_rms = _box_convolve(work)
 
     # --- Local statistics setup ---
     valid = np.isfinite(work_rms).astype(float)
@@ -480,11 +617,36 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     grow_mask = (sm_mask > 0.3) & (np.abs(sig_map) > n_sigma_grow)
 
     labeled, n_labels = label(grow_mask)
-    seed_labels = np.unique(labeled[seed_mask])
-    seed_labels = seed_labels[seed_labels != 0]
-    coherent_excess = np.isin(labeled, seed_labels)
+    # components of grow_mask containing a seed pixel (label 0 = background)
+    seeded = np.zeros(n_labels + 1, dtype=bool)
+    seeded[labeled[seed_mask]] = True
+    seeded[0] = False
+    coherent_excess = seeded[labeled]
     work[coherent_excess] = np.nan
     return work, star_mask | unwise_mask, bright_locs, rms_flag, coherent_excess
+
+
+def _nanmedian_small(a, axis):
+    """np.nanmedian(a, axis) for a 2-D float array whose `axis` is shorter
+    than 600, where numpy goes through np.ma.median: sort with NaNs last,
+    take the middle pair, sum it along the axis, / 2, NaN for an all-NaN
+    slice. Done here without the masked-array machinery, with the same
+    argsort on the same inf-filled data so even ties order identically, and
+    the same ndarray.sum reduction (which turns -0.0 + -0.0 into +0.0)."""
+    nan = np.isnan(a)
+    order = np.argsort(np.where(nan, np.inf, a), axis=axis)
+    srt = np.take_along_axis(a, order, axis=axis)
+    count = a.shape[axis] - nan.sum(axis=axis, keepdims=True)
+    h = count // 2
+    lo = np.where(count % 2 == 1, h, h - 1)
+    lh = np.concatenate([np.maximum(lo, 0), np.minimum(h, a.shape[axis] - 1)], axis=axis)
+    pair = np.take_along_axis(srt, lh, axis=axis)
+    # np.ma swaps a masked (NaN) pick, possible when +inf ties, for +inf
+    pair[np.isnan(pair)] = np.inf
+    med = pair.sum(axis=axis, keepdims=True)
+    np.true_divide(med, 2., out=med)
+    med[count == 0] = np.nan
+    return np.squeeze(med, axis=axis)
 
 
 def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
@@ -521,7 +683,7 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
             work_slice[:, n_valid < 0.4 * lane_width] = np.nan   # mask sparse columns
 
         # Estimate from star-masked residual
-        pattern = np.nanmedian(work_slice, axis=short_axis)
+        pattern = _nanmedian_small(work_slice, short_axis)
         sparse_mask = ~np.isfinite(pattern)
 
         if sparse_mask.any() and (~sparse_mask).sum() > 2:
@@ -555,7 +717,7 @@ def _collect_stats(status, weight, work_res=None, sky_map=None, lane_corr=None, 
         "BGWRANGE": _fin(work_range),                                  # p95 - p5 of work_res [DN]
         "BGMASKF": _fin(np.isnan(work_res).mean()) if work_res is not None else _SENTINEL,
         "BGSKYMED": _fin(np.nanmedian(sky_map)) if sky_map is not None else _SENTINEL,
-        "BGSKYRNG": _fin(np.nanpercentile(sky_map, 95) - np.nanpercentile(sky_map, 5))
+        "BGSKYRNG": _fin(np.subtract(*np.nanpercentile(sky_map, [95, 5])))
                     if sky_map is not None else _SENTINEL,             # sky gradient [DN]
         "BGLANEAM": _fin(np.nanstd(lane_corr)) if lane_corr is not None else _SENTINEL,  # applied stripe amplitude [DN]
         "BGCOVF": _fin((weight > 0).mean()) if weight is not None else _SENTINEL,        # coadd model coverage
@@ -588,15 +750,8 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     shape_out = fullimg.shape
     coadd_ids = get_overlapping_coadds(ra_exp, dec_exp, atlas_data)
 
-    sum_stars = np.zeros(shape_out, dtype=np.float64)
-    weight = np.zeros(shape_out, dtype=np.float64)
-    for coadd_id in coadd_ids:
-        stars_proj = project_coadd_onto_exposure(coadd_id, model_dir, wcs_exp, shape_out, band_num, atlas_data)
-        if stars_proj is None:
-            continue
-        valid = np.isfinite(stars_proj)
-        sum_stars[valid] += stars_proj[valid]
-        weight[valid] += 1.0
+    sum_stars, weight, unwise_flagged = project_tiles_onto_exposure(
+        coadd_ids, model_dir, band_num, release, wcs_exp, shape_out, atlas_data)
 
     if weight.max() == 0:
         return fullimg, _collect_stats("NOPROJ", weight)
@@ -610,12 +765,10 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     stars_dn = avg_stars_nm * zeropointToScale(zp)
     residual = fullimg - stars_dn
 
-    unwise_flagged = get_unwisemask_for_exposure(coadd_ids, release, wcs_exp, shape_out, atlas_data)
-
     with _stage('dilate'):
         star_locs = (stars_dn > star_dn_threshold)
-        star_mask = binary_dilation(star_locs, iterations=dilation_iters)
-        unwise_mask = binary_dilation(unwise_flagged, iterations=unwise_dilation_iters)
+        star_mask = _dilate(star_locs, dilation_iters)
+        unwise_mask = _dilate(unwise_flagged, unwise_dilation_iters)
 
     with _stage('sky'):
         sky_map = estimate_sky(residual, fullgood, star_mask, unwise_mask, npix=100)
@@ -629,7 +782,8 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        work_range = np.nanpercentile(work_res, 95) - np.nanpercentile(work_res, 5)
+        p5, p95 = np.nanpercentile(work_res, [5, 95])
+        work_range = p95 - p5
 
     if work_range > sky_gradient_limit:
         return fullimg, _collect_stats("BIGSKY", weight, work_res, sky_map, None, work_range)
