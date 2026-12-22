@@ -66,9 +66,7 @@ compare_moon_all = None # should get assigned in main
 destripe_ctx = None # should get assigned in main
 # --save-corrected-images: directory for the stripe-corrected L1b frames, or None
 destripe_save_dir = None # should get assigned in main
-# --destripe-cache: reuse already-saved corrected frames from destripe_save_dir?
-destripe_use_cache = False # should get assigned in main
-# --force-bg: rewrite saved corrected frames even if they already exist?
+# --force-bg: recompute and overwrite saved corrected frames instead of reusing them?
 destripe_force = False # should get assigned in main
 # --destripe: {(scan_id, frame_num): included} from the frames table of a
 # coadd of the same tile without --destripe, or None. The exposures and
@@ -2583,7 +2581,7 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
     ofn = None
     if destripe_save_dir is not None:
         ofn = destripe_utils.corrected_frame_path(destripe_save_dir, intfn)
-        if destripe_use_cache:
+        if not destripe_force:
             # The correction depends only on per-frame inputs, so a frame
             # corrected for any other tile is reusable here. Read it at the
             # point of use (not via a path resolved earlier) and fall through
@@ -2615,9 +2613,8 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
     if ofn is not None and stats['BGSTAT'] == 'OK':
         # Only 'OK' frames are actually modified, so only those are worth
         # saving; 'NOPROJ'/'BIGSKY' frames bail out early and are cheap to redo.
-        if destripe_force or not os.path.exists(ofn):
-            destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats)
-            debug('Wrote', ofn)
+        destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats)
+        debug('Wrote', ofn)
     return corrected, stats
 
 def _coadd_one_round1(X, store_xy_coords=False):
@@ -3305,13 +3302,9 @@ def main():
                             '-frames.fits table (PATH is that file, or that run\'s --outdir). '
                             'Without this, the exposures and quadrants are chosen from the '
                             'corrected images.'))
-    parser.add_argument('--destripe-cache', dest='destripe_cache', action='store_true',
-                      default=False,
-                      help=('For --save-corrected-images: reuse already-saved corrected frames '
-                            'instead of recomputing them'))
     parser.add_argument('--force-bg', dest='force_bg', action='store_true', default=False,
                       help=('For --save-corrected-images: recompute and overwrite saved corrected '
-                            'frames even if they already exist (overrides --destripe-cache)'))
+                            'frames (default: reuse frames already saved there)'))
     parser.add_argument('-v', '--verbose', dest='verbose', action='count',
                         default=0, help='Make more verbose')
 
@@ -3343,7 +3336,6 @@ def main():
     # (this needs to happen before the multiprocessing pools are created)
     global destripe_ctx
     global destripe_save_dir
-    global destripe_use_cache
     global destripe_force
     if opt.destripe:
         if not opt.band in [None, 1, 2]:
@@ -3358,16 +3350,15 @@ def main():
             destripe_save_dir = (opt.save_corrected_images or
                                  os.path.join(opt.outdir, 'corrected-frames'))
             destripe_force = opt.force_bg
-            destripe_use_cache = opt.destripe_cache and not opt.force_bg
             print('Writing stripe-corrected L1b frames to', destripe_save_dir,
-                  '(reusing existing ones)' if destripe_use_cache else
-                  '(overwriting existing ones)' if destripe_force else '')
+                  '(overwriting existing ones)' if destripe_force else
+                  '(reusing existing ones)')
     elif opt.save_corrected_images is not None:
         parser.error('--save-corrected-images requires --destripe')
     if opt.match_frames is not None and not opt.destripe:
         parser.error('--match-frames requires --destripe')
-    if (opt.destripe_cache or opt.force_bg) and destripe_save_dir is None:
-        parser.error('--destripe-cache / --force-bg require --save-corrected-images')
+    if opt.force_bg and destripe_save_dir is None:
+        parser.error('--force-bg requires --save-corrected-images')
 
     if opt.threads:
         mp2 = multiproc(opt.threads)
@@ -3483,7 +3474,7 @@ def main():
                     # --destripe options are read from module globals set in
                     # main(), not passed through to one_coadd()
                     'destripe', 'destripe_model_dir', 'destripe_release',
-                    'destripe_atlas', 'save_corrected_images', 'destripe_cache',
+                    'destripe_atlas', 'save_corrected_images',
                     'force_bg', 'match_frames']:
             kwargs.pop(key)
 
