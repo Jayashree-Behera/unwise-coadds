@@ -16,8 +16,11 @@ from scipy.ndimage import binary_dilation, label
 from zp_lookup import ZPLookUp
 import random
 from warp_utils import WarpMetaParameters, mask_extreme_pix, compute_warp, apply_warp, gen_warp_table, update_included_bitmask, parse_write_quadrant_masks, RecoveryStats, pad_rebin_weighted, ReferenceImage, QuadrantWarp, reference_image_from_dir
-from unwise_utils import tile_to_radec, int_from_scan_frame, zeropointToScale, retrieve_git_version, get_dir_for_coadd, get_epoch_breaks, get_coadd_tile_wcs, get_l1b_file, download_frameset_1band, sanity_check_inputs, phase_from_scanid, header_reference_keywords, get_l1b_dirs, is_nearby, good_scan_mask, ascending
+from unwise_utils import tile_to_radec, int_from_scan_frame, zeropointToScale, retrieve_git_version, get_dir_for_coadd, get_epoch_breaks, get_coadd_tile_wcs, get_l1b_file, download_frameset_1band, clear_partial_l1b_triplet, sanity_check_inputs, phase_from_scanid, header_reference_keywords, get_l1b_dirs, is_nearby, good_scan_mask, ascending
 from hi_lo import HiLo
+# Keeps round-1 results on disk for very deep fields, where holding them all
+# in memory is what makes a pole field impossible; see r1_spill.py.
+import r1_spill
 
 import fitsio
 
@@ -58,6 +61,22 @@ unc_gz = True
 int_gz = None # should get assigned in main
 use_zp_meta = None # should get assigned in main
 compare_moon_all = None # should get assigned in main
+# --destripe: a (atlas_data, model_dir, release, band) tuple, or None for no
+# stripe/background correction of the L1b frames before coaddition
+destripe_ctx = None # should get assigned in main
+# --save-corrected-images: directory for the stripe-corrected L1b frames, or None
+destripe_save_dir = None # should get assigned in main
+# --destripe-cache: reuse already-saved corrected frames from destripe_save_dir?
+destripe_use_cache = False # should get assigned in main
+# --force-bg: rewrite saved corrected frames even if they already exist?
+destripe_force = False # should get assigned in main
+# --destripe: {(scan_id, frame_num): included} from the frames table of a
+# coadd of the same tile without --destripe, or None. The exposures and
+# quadrants kept are then forced to match it, so the correction changes pixel
+# values but never which exposures go into the coadd.
+match_included = None # should get assigned in main
+# per-exposure outlier masks are only needed for --output_masks (or plots)
+want_output_masks = True # should get assigned in main
 
 class FirstRoundCoadd():
     def __init__(self, coimg1, cow1, coppstd1, cowimgsq1, con1):
@@ -97,6 +116,7 @@ class FirstRoundImage():
         self.rimg_bak = None # for debugging only; once warping performed, will hold raw image
         self.scan_id = None
         self.frame_num = None
+        self.destripe = None # stripe-correction stats, if --destripe
 
     def clear_xy_coords(self):
         print("deleting x, y coordinates for quadrant " + str(self.quadrant))
@@ -116,6 +136,7 @@ class SecondRoundImage():
         self.w = None
         self.included = None
         self.omask = None
+        self.destripe = None # stripe-correction stats, if --destripe
 
         self.coslc = None
         self.coimgsq = None
@@ -589,11 +610,24 @@ def split_one_quadrant(rimg, wise, quad_num, redo_sky=False, reference=None, del
     if reference is not None:
         warp = do_one_warp(rimg_quad, wise, reference, debug=debug, do_rebin=do_rebin)
 
+        forced = None
+        if match_included is not None and only_good_chi2:
+            # warp recovery: recover exactly the quadrants that the run
+            # without --destripe recovered
+            forced = match_included.get((str(wise.scan_id).strip(), int(wise.frame_num)))
+            if forced is not None:
+                forced = bool(forced & (2**rimg_quad.quadrant))
+                if forced and warp is None:
+                    print('WARNING: match frames: cannot recover quadrant %i of %s %i (no warp)' %
+                          (rimg_quad.quadrant, wise.scan_id, wise.frame_num))
+
         if warp is not None:
              rimg_quad.warp = warp
 #            if do_apply_warp kw set, modify rimg_quad.rimg by subtracting the warp image
-             if do_apply_warp:
+             if do_apply_warp and forced is None:
                  rimg_quad = apply_warp(rimg_quad, wise.band, save_raw=save_raw, only_good_chi2=only_good_chi2)
+             elif do_apply_warp and forced:
+                 rimg_quad = apply_warp(rimg_quad, wise.band, save_raw=save_raw, only_good_chi2=False)
     # clear some space in memory if x,y coords no longer needed
     if delete_xy_coords:
         rimg_quad.clear_xy_coords()
@@ -1098,13 +1132,25 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
             download = False
             if wdir is None:
                 download = try_download
-                wdir = 'merge_p1bm_frm'
+                # Download into the 'missing' directory from l1b_dirs.yml rather
+                # than a cwd-relative path, so frames land in shared storage and
+                # are found by the wdirs['missing'] pass on later runs.
+                wdir = wdirs['missing']
 
             # the intensity image filename
             intfn = get_l1b_file(wdir, wise.scan_id, wise.frame_num, band, int_gz=int_gz)
 
             if download:
-                download_frameset_1band(wise.scan_id, wise.frame_num, band)
+                # An earlier interrupted download can leave one or two of the
+                # three files behind. That frame is unusable, but looks present
+                # enough to be skipped rather than refetched, so it would stay
+                # broken forever. Clear it before asking wget for the set.
+                nrm = clear_partial_l1b_triplet(intfn, int_gz=int_gz)
+                if nrm:
+                    print('Removed %i file(s) of an incomplete frame before '
+                          're-downloading:' % nrm, intfn)
+                download_frameset_1band(wise.scan_id, wise.frame_num, band,
+                                        dest_dir=wdirs['missing'])
 
             if not os.path.exists(intfn):
                 debug('does not exist:', intfn)
@@ -1267,6 +1313,9 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
     hdr.add_record(dict(name='UNW_FRNR', value=nframes_random, comment='unWISE N random frames'))
     hdr.add_record(dict(name='UNW_MEDF', value=medfilt, comment='unWISE median filter sz'))
     hdr.add_record(dict(name='UNW_BGMA', value=bgmatch, comment='unWISE background matching?'))
+    if destripe_ctx is not None:
+        hdr.add_record(dict(name='UNW_DSTR', value=True,
+                            comment='unWISE L1b stripe correction?'))
 
     referen1, referen2 = header_reference_keywords(reference_dir)
     hdr.add_record(dict(name='REFEREN1', value=referen1, comment='reference coadd directory'))
@@ -1290,6 +1339,14 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
     WISE.npixpatched = np.zeros(len(WISE), np.int32)
     WISE.npixrchi    = np.zeros(len(WISE), np.int32)
     WISE.weight      = np.zeros(len(WISE), np.float32)
+    if destripe_ctx is not None:
+        # per-frame stripe-correction stats; see destripe_utils._collect_stats
+        from destripe_utils import STATS_KEYS
+        for k in STATS_KEYS:
+            if k == 'BGSTAT':
+                WISE.set(k.lower(), np.array([''] * len(WISE), dtype='U8'))
+            else:
+                WISE.set(k.lower(), np.zeros(len(WISE), np.float32))
 
     if not warp_all:
         Iused = np.flatnonzero(WISE.use & ~(WISE.moon_rej | (WISE.nearby_planets != 0))) # hack !!!!!
@@ -1596,6 +1653,9 @@ def parse_write_masks(outdir, tag, WISE, Iused, masks, int_gz, ofn, ti, output_m
         WISE.npixpatched[ii] = mm.npatched
         WISE.npixrchi   [ii] = mm.nrchipix
         WISE.weight     [ii] = mm.w
+        if mm.destripe is not None:
+            for k,v in mm.destripe.items():
+                WISE.get(k.lower())[ii] = v
 
         if not mm.included:
             continue
@@ -1645,6 +1705,7 @@ def _coadd_one_round2(X):
     mm.pa       = rr.pa
     mm.ascending = rr.ascending
     mm.w        = rr.w
+    mm.destripe = rr.destripe
     mm.included = 1
 
     cox0,cox1,coy0,coy1 = rr.coextent
@@ -1706,24 +1767,34 @@ def _coadd_one_round2(X):
     # Add rchi-masked pixels to the mask
     # (clear bit 2)
     rr.rmask[badpix] = (rr.rmask[badpix] & ~np.uint8(2))
-    mm.omask = np.zeros((int(rr.wcs.get_height()), int(rr.wcs.get_width())),
-                        badpixmask.dtype)
-    try:
-        Yo,Xo,Yi,Xi,nil = resample_with_wcs(rr.wcs, rr.cosubwcs, [], None)
-        mm.omask[Yo,Xo] = badpixmask[Yi,Xi]
-    except OverlapError:
-        import traceback
-        debug('WARNING: Caught OverlapError resampling rchi mask')
-        debug('rr WCS', rr.wcs)
-        debug('shape', mm.omask.shape)
-        debug('cosubwcs:', rr.cosubwcs)
-        if logger.isEnabledFor(logging.DEBUG):
-            traceback.print_exc(None, sys.stdout)
+    # Resampling the outlier mask back to the L1b frame is only needed to
+    # write it out (--output_masks) or plot it.
+    if want_output_masks or plotfn:
+        mm.omask = np.zeros((int(rr.wcs.get_height()), int(rr.wcs.get_width())),
+                            badpixmask.dtype)
+        try:
+            Yo,Xo,Yi,Xi,nil = resample_with_wcs(rr.wcs, rr.cosubwcs, [], None)
+            mm.omask[Yo,Xo] = badpixmask[Yi,Xi]
+        except OverlapError:
+            import traceback
+            debug('WARNING: Caught OverlapError resampling rchi mask')
+            debug('rr WCS', rr.wcs)
+            debug('shape', mm.omask.shape)
+            debug('cosubwcs:', rr.cosubwcs)
+            if logger.isEnabledFor(logging.DEBUG):
+                traceback.print_exc(None, sys.stdout)
 
     if mm.nrchipix > mm.ncopix * rchi_fraction:
         print('WARNING: dropping exposure %s: n rchi pixels %i / %i' %
                (scanid, mm.nrchipix, mm.ncopix))
         mm.included = 0
+
+    if match_included is not None and rr.quadrant == -1:
+        forced = match_included.get((str(rr.scan_id).strip(), int(rr.frame_num)))
+        if forced is not None and bool(forced) != bool(mm.included):
+            print('Match frames: %s exposure %s, as in the run without --destripe' %
+                  ('keeping' if forced else 'dropping', scanid))
+            mm.included = int(bool(forced))
 
     if ps1:
         # save for later
@@ -2369,6 +2440,10 @@ def coadd_wise(tile, cowcs, WISE, ps, band, mp1, mp2,
                 mm.scan_id = this_scan_id
                 mm.frame_num = this_frame_num
             masks.append(mm)
+        if isinstance(rimgs, r1_spill.SpilledList):
+            # round 2 has consumed every round-1 result
+            print(rimgs.store.stats())
+            rimgs.close()
     else:
         # this will be screwed up if warp_all is True ...
         args = []
@@ -2496,6 +2571,55 @@ def subtract_coadd_sky(coimg, coimgb, con):
 
     return coimg, coimgb, sky
 
+def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
+    '''
+    Remove the stripe pattern from a full L1b frame (--destripe).
+
+    Returns the corrected image and a dict of per-frame stats. If the
+    correction fails, the image is returned uncorrected, with stats
+    BGSTAT = "FAILED".
+    '''
+    import destripe_utils
+    ofn = None
+    if destripe_save_dir is not None:
+        ofn = destripe_utils.corrected_frame_path(destripe_save_dir, intfn)
+        if destripe_use_cache:
+            # The correction depends only on per-frame inputs, so a frame
+            # corrected for any other tile is reusable here. Read it at the
+            # point of use (not via a path resolved earlier) and fall through
+            # to recomputing if anything at all goes wrong.
+            cached = destripe_utils.load_corrected_exposure(
+                ofn, shape=fullimg.shape)
+            if cached is not None:
+                debug('Destripe: cached', ofn)
+                return cached
+
+    fullgood = ((fullmask & maskbits) == 0)
+    fullgood[fullunc == 0] = False
+    fullgood[np.logical_not(np.isfinite(fullimg))] = False
+    fullgood[np.logical_not(np.isfinite(fullunc))] = False
+
+    atlas_data, model_dir, release, destripe_band = destripe_ctx
+    t0 = Time()
+    try:
+        corrected, stats = destripe_utils.destripe_frame(
+            fullimg, fullgood, wcs, zp, float(ihdr['CRVAL1']), float(ihdr['CRVAL2']),
+            atlas_data, model_dir, destripe_band, release)
+    except Exception:
+        import traceback
+        print('WARNING: stripe correction failed; using uncorrected frame', intfn)
+        traceback.print_exc()
+        return fullimg, destripe_utils.failed_stats()
+    debug('Destripe:', stats['BGSTAT'], Time() - t0)
+
+    if ofn is not None and stats['BGSTAT'] == 'OK':
+        # Only 'OK' frames are actually modified, so only those are worth
+        # saving; 'NOPROJ'/'BIGSKY' frames bail out early and are cheap to redo.
+        if destripe_force or not os.path.exists(ofn):
+            destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats)
+            debug('Wrote', ofn)
+    return corrected, stats
+
 def _coadd_one_round1(X, store_xy_coords=False):
     '''
     For multiprocessing, the function called to do round 1 on a single
@@ -2563,6 +2687,13 @@ def _coadd_one_round1(X, store_xy_coords=False):
             badbits.append(23)
 
     maskbits = sum([1<<bit for bit in badbits])
+
+    destripe_stats = None
+    if destripe_ctx is not None:
+        fullimg, destripe_stats = _destripe_frame(fullimg, fullmask, fullunc, maskbits,
+                                                  wcs_full, zp, ihdr, intfn)
+        img = fullimg[slc]
+
     goodmask = ((mask & maskbits) == 0)
     goodmask[unc == 0] = False
     goodmask[np.logical_not(np.isfinite(img))] = False
@@ -2748,6 +2879,7 @@ def _coadd_one_round1(X, store_xy_coords=False):
     rr.cowcs_full = cowcs
     rr.scan_id = wise.scan_id
     rr.frame_num = wise.frame_num
+    rr.destripe = destripe_stats
 
     if store_xy_coords:
         rr.x_l1b = Xi
@@ -2774,7 +2906,24 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
     zp_lookup_obj = ZPLookUp(band, poly=True)
 
     rstats = None # dummy
-    if reference is None:
+    if reference is None and r1_spill.should_spill(len(WISE)):
+        # Deep field: hold round-1 results on disk rather than in RAM.
+        # mp.map() would hold all of them in memory at once; imap() yields
+        # them one at a time, in order, so each is written out and released
+        # as it arrives.
+        spill_store = r1_spill.R1Store(nframes=len(WISE))
+        print('Round 1: spilling results for %i exposures to %s'
+              % (len(WISE), spill_store.dir))
+        rimgs = r1_spill.SpilledList(spill_store)
+        args = ((wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
+                 checkmd5, zp_lookup_obj)
+                for wi, wise in enumerate(WISE))
+        for rr in mp.imap(_coadd_one_round1, args):
+            rimgs.append(rr)
+            del rr
+        del args
+        print(spill_store.stats())
+    elif reference is None:
         args = []
         for wi,wise in enumerate(WISE):
             args.append((wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
@@ -2822,6 +2971,9 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         cube = np.zeros((len([rr for rr in rimgs if rr is not None]), H, W),
                         np.float32)
         z = 0
+    # A spilled list hands out a fresh copy on every read, so changes made
+    # here (included_round1, bgmatch) must be written back for round 2.
+    spilled = isinstance(rimgs, r1_spill.SpilledList)
     t0 = Time()
     for wi,rr in enumerate(rimgs):
         if rr is None:
@@ -2856,6 +3008,9 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         if cube1:
             cube[(z,)+slc] = rr.rimg.astype(np.float32)
             z += 1
+
+        if spilled:
+            rimgs[wi] = rr
             
         # if ps:
         #     # Show the coadd as it's accumulated
@@ -2975,6 +3130,69 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
 
     r1_coadd = FirstRoundCoadd(coimg, cow, coppstd, coimgsq, con1)
     return rimgs, r1_coadd, rstats, cube
+
+def frames_table_path(outdir, coadd_id, band):
+    '''The -frames.fits table that one_coadd writes for this tile and band.'''
+    return os.path.join(get_dir_for_coadd(outdir, coadd_id),
+                        'unwise-%s-w%i-frames.fits' % (coadd_id, band))
+
+def read_match_included(fn):
+    '''{(scan_id, frame_num): included} from a -frames.fits table.'''
+    T = fitsio.read(fn, columns=['scan_id', 'frame_num', 'included'])
+    scan_ids = [s.decode() if isinstance(s, bytes) else str(s) for s in T['scan_id']]
+    return dict(((sid.strip(), int(f)), int(inc))
+                for sid, f, inc in zip(scan_ids, T['frame_num'], T['included']))
+
+def run_without_destripe(argv, outdir):
+    '''
+    Run this same command without --destripe, writing to outdir, to find out
+    which exposures and quadrants the coadd keeps without the correction.
+    '''
+    import subprocess
+    drop_flags = ['--destripe', '--destripe-cache', '--force-bg']
+    drop_with_value = ['--destripe-model-dir', '--destripe-release', '--destripe-atlas',
+                       '--match-frames', '--outdir', '-o']
+    args = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        name = a.split('=', 1)[0]
+        i += 1
+        if name in drop_flags:
+            continue
+        if name in drop_with_value:
+            if '=' not in a:
+                i += 1
+            continue
+        if name == '--save-corrected-images':
+            # optional value
+            if '=' not in a and i < len(argv) and not argv[i].startswith('-'):
+                i += 1
+            continue
+        args.append(a)
+    cmd = ([sys.executable, os.path.abspath(__file__)] + args +
+           ['--outdir', outdir, '--force'])
+    print('Running without --destripe to choose the exposures:', ' '.join(cmd))
+    sys.stdout.flush()
+    subprocess.check_call(cmd)
+
+def get_destripe_context(band, model_dir, release, atlas_path):
+    '''
+    Set up the inputs for the L1b stripe correction (--destripe): the atlas
+    tile table (coadd_id, ra, dec) and the model/mask directories.
+    '''
+    import destripe_utils
+    # Resolve the crowdsource dependency here rather than per-frame:
+    # _destripe_frame catches everything and falls back to the uncorrected
+    # image, so a missing dependency would otherwise silently produce a
+    # completely uncorrected coadd.
+    destripe_utils.get_sky_im()
+    if not os.path.isdir(model_dir):
+        raise RuntimeError('--destripe-model-dir does not exist: %s' % model_dir)
+    if not os.path.exists(atlas_path):
+        raise RuntimeError('--destripe-atlas does not exist: %s' % atlas_path)
+    atlas_data = fitsio.read(atlas_path)
+    return (atlas_data, model_dir, release, band)
 
 def main():
     import argparse
@@ -3102,6 +3320,31 @@ def main():
                       help='Include a min/max rejection stpe during first round coaddition.')
     parser.add_argument('--no_output_masks', dest='output_masks', action='store_false', default=True,
                       help='Turn off writing of per-exposure mask outputs.')
+    parser.add_argument('--destripe', dest='destripe', action='store_true', default=False,
+                      help='Remove the per-channel stripe pattern from the W1/W2 L1b frames before coadding?')
+    parser.add_argument('--destripe-model-dir', dest='destripe_model_dir', default=None,
+                      help='For --destripe: directory of crowdsource model images, <coadd_id>.<band>.mod.fits')
+    parser.add_argument('--destripe-release', dest='destripe_release', default=None,
+                      help='For --destripe: unwise release tag used to find -msk.fits.gz artifact masks')
+    parser.add_argument('--destripe-atlas', dest='destripe_atlas', default=None,
+                      help='For --destripe: atlas FITS table with CRVAL and COADD_ID columns')
+    parser.add_argument('--save-corrected-images', dest='save_corrected_images',
+                      nargs='?', const='', default=None, metavar='DIR',
+                      help=('For --destripe: also write the stripe-corrected L1b intensity images, '
+                            'to DIR (default: <outdir>/corrected-frames)'))
+    parser.add_argument('--match-frames', dest='match_frames', default=None, metavar='PATH',
+                      help=('For --destripe: keep exactly the exposures and quadrants that a '
+                            'coadd of this tile without --destripe kept, read from its '
+                            '-frames.fits table (PATH is that file, or that run\'s --outdir). '
+                            'Without this, --destripe first runs the coadd without --destripe '
+                            'to find them.'))
+    parser.add_argument('--destripe-cache', dest='destripe_cache', action='store_true',
+                      default=False,
+                      help=('For --save-corrected-images: reuse already-saved corrected frames '
+                            'instead of recomputing them'))
+    parser.add_argument('--force-bg', dest='force_bg', action='store_true', default=False,
+                      help=('For --save-corrected-images: recompute and overwrite saved corrected '
+                            'frames even if they already exist (overrides --destripe-cache)'))
     parser.add_argument('-v', '--verbose', dest='verbose', action='count',
                         default=0, help='Make more verbose')
 
@@ -3126,6 +3369,38 @@ def main():
 
     global compare_moon_all
     compare_moon_all = opt.compare_moon_all
+
+    global want_output_masks
+    want_output_masks = opt.output_masks
+
+    # (this needs to happen before the multiprocessing pools are created)
+    global destripe_ctx
+    global destripe_save_dir
+    global destripe_use_cache
+    global destripe_force
+    if opt.destripe:
+        if not opt.band in [None, 1, 2]:
+            parser.error('--destripe only applies to W1 and W2')
+        if (opt.destripe_model_dir is None or opt.destripe_release is None
+                or opt.destripe_atlas is None):
+            parser.error('--destripe requires --destripe-model-dir, '
+                         '--destripe-release, and --destripe-atlas')
+        destripe_ctx = get_destripe_context(opt.band or 1, opt.destripe_model_dir,
+                                            opt.destripe_release, opt.destripe_atlas)
+        if opt.save_corrected_images is not None:
+            destripe_save_dir = (opt.save_corrected_images or
+                                 os.path.join(opt.outdir, 'corrected-frames'))
+            destripe_force = opt.force_bg
+            destripe_use_cache = opt.destripe_cache and not opt.force_bg
+            print('Writing stripe-corrected L1b frames to', destripe_save_dir,
+                  '(reusing existing ones)' if destripe_use_cache else
+                  '(overwriting existing ones)' if destripe_force else '')
+    elif opt.save_corrected_images is not None:
+        parser.error('--save-corrected-images requires --destripe')
+    if opt.match_frames is not None and not opt.destripe:
+        parser.error('--match-frames requires --destripe')
+    if (opt.destripe_cache or opt.force_bg) and destripe_save_dir is None:
+        parser.error('--destripe-cache / --force-bg require --save-corrected-images')
 
     if opt.threads:
         mp2 = multiproc(opt.threads)
@@ -3191,6 +3466,34 @@ def main():
     if opt.name:
         tile.coadd_id = opt.name
 
+    global match_included
+    if (destripe_ctx is not None and not opt.preprocess and not opt.wishlist
+            and not os.environ.get('UNWISE_DESTRIPE_NO_MATCH')):
+        # Make --destripe keep the same exposures and quadrants as the coadd
+        # without it. (UNWISE_DESTRIPE_NO_MATCH=1 turns this off, for tests.)
+        if opt.match_frames is not None:
+            fn = opt.match_frames
+            if os.path.isdir(fn):
+                fn = frames_table_path(fn, tile.coadd_id, opt.band)
+            print('Matching the exposures kept in', fn)
+            match_included = read_match_included(fn)
+        elif opt.grid:
+            print('WARNING: --destripe with --grid: exposures are not matched to a '
+                  'run without --destripe (use --match-frames)')
+        elif opt.force or not os.path.exists(os.path.join(
+                get_dir_for_coadd(opt.outdir, tile.coadd_id),
+                'unwise-%s-w%i-img-m.fits' % (tile.coadd_id, opt.band))):
+            import shutil
+            trymakedirs(opt.outdir)
+            tmpdir = tempfile.mkdtemp(prefix='nodestripe-%s-w%i-' % (tile.coadd_id, opt.band),
+                                      dir=opt.outdir)
+            try:
+                run_without_destripe(sys.argv[1:], tmpdir)
+                match_included = read_match_included(
+                    frames_table_path(tmpdir, tile.coadd_id, opt.band))
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
     ps = None
     if opt.plots:
         from astrometry.util.plotutils import PlotSequence
@@ -3227,7 +3530,12 @@ def main():
             kwargs.update({ to: kwargs.pop(fr) })
         for key in ['threads', 'threads1', 'plots', 'pdf', 'plotprefix',
                     'size', 'width', 'height', 'ra', 'dec', 'band', 'name',
-                    'tile', 'preprocess', 'grid', 'verbose']:
+                    'tile', 'preprocess', 'grid', 'verbose',
+                    # --destripe options are read from module globals set in
+                    # main(), not passed through to one_coadd()
+                    'destripe', 'destripe_model_dir', 'destripe_release',
+                    'destripe_atlas', 'save_corrected_images', 'destripe_cache',
+                    'force_bg', 'match_frames']:
             kwargs.pop(key)
 
         orig_name = tile.coadd_id
