@@ -3143,39 +3143,6 @@ def read_match_included(fn):
     return dict(((sid.strip(), int(f)), int(inc))
                 for sid, f, inc in zip(scan_ids, T['frame_num'], T['included']))
 
-def run_without_destripe(argv, outdir):
-    '''
-    Run this same command without --destripe, writing to outdir, to find out
-    which exposures and quadrants the coadd keeps without the correction.
-    '''
-    import subprocess
-    drop_flags = ['--destripe', '--destripe-cache', '--force-bg']
-    drop_with_value = ['--destripe-model-dir', '--destripe-release', '--destripe-atlas',
-                       '--match-frames', '--outdir', '-o']
-    args = []
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        name = a.split('=', 1)[0]
-        i += 1
-        if name in drop_flags:
-            continue
-        if name in drop_with_value:
-            if '=' not in a:
-                i += 1
-            continue
-        if name == '--save-corrected-images':
-            # optional value
-            if '=' not in a and i < len(argv) and not argv[i].startswith('-'):
-                i += 1
-            continue
-        args.append(a)
-    cmd = ([sys.executable, os.path.abspath(__file__)] + args +
-           ['--outdir', outdir, '--force'])
-    print('Running without --destripe to choose the exposures:', ' '.join(cmd))
-    sys.stdout.flush()
-    subprocess.check_call(cmd)
-
 def get_destripe_context(band, model_dir, release, atlas_path):
     '''
     Set up the inputs for the L1b stripe correction (--destripe): the atlas
@@ -3336,8 +3303,8 @@ def main():
                       help=('For --destripe: keep exactly the exposures and quadrants that a '
                             'coadd of this tile without --destripe kept, read from its '
                             '-frames.fits table (PATH is that file, or that run\'s --outdir). '
-                            'Without this, --destripe first runs the coadd without --destripe '
-                            'to find them.'))
+                            'Without this, the exposures and quadrants are chosen from the '
+                            'corrected images.'))
     parser.add_argument('--destripe-cache', dest='destripe_cache', action='store_true',
                       default=False,
                       help=('For --save-corrected-images: reuse already-saved corrected frames '
@@ -3467,32 +3434,14 @@ def main():
         tile.coadd_id = opt.name
 
     global match_included
-    if (destripe_ctx is not None and not opt.preprocess and not opt.wishlist
-            and not os.environ.get('UNWISE_DESTRIPE_NO_MATCH')):
-        # Make --destripe keep the same exposures and quadrants as the coadd
-        # without it. (UNWISE_DESTRIPE_NO_MATCH=1 turns this off, for tests.)
-        if opt.match_frames is not None:
-            fn = opt.match_frames
-            if os.path.isdir(fn):
-                fn = frames_table_path(fn, tile.coadd_id, opt.band)
-            print('Matching the exposures kept in', fn)
-            match_included = read_match_included(fn)
-        elif opt.grid:
-            print('WARNING: --destripe with --grid: exposures are not matched to a '
-                  'run without --destripe (use --match-frames)')
-        elif opt.force or not os.path.exists(os.path.join(
-                get_dir_for_coadd(opt.outdir, tile.coadd_id),
-                'unwise-%s-w%i-img-m.fits' % (tile.coadd_id, opt.band))):
-            import shutil
-            trymakedirs(opt.outdir)
-            tmpdir = tempfile.mkdtemp(prefix='nodestripe-%s-w%i-' % (tile.coadd_id, opt.band),
-                                      dir=opt.outdir)
-            try:
-                run_without_destripe(sys.argv[1:], tmpdir)
-                match_included = read_match_included(
-                    frames_table_path(tmpdir, tile.coadd_id, opt.band))
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
+    if destripe_ctx is not None and opt.match_frames is not None:
+        # Make --destripe keep the same exposures and quadrants as the
+        # coadd without it.
+        fn = opt.match_frames
+        if os.path.isdir(fn):
+            fn = frames_table_path(fn, tile.coadd_id, opt.band)
+        print('Matching the exposures kept in', fn)
+        match_included = read_match_included(fn)
 
     ps = None
     if opt.plots:

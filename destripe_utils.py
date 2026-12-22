@@ -21,7 +21,7 @@ import fitsio
 
 from astropy.coordinates import SkyCoord
 import astropy.units as u
-from astropy.stats import sigma_clipped_stats, mad_std
+from astropy.stats import sigma_clipped_stats
 from astropy.convolution import convolve, Box2DKernel
 from astropy.utils.exceptions import AstropyUserWarning
 
@@ -148,12 +148,11 @@ def timing_report():
     total = sum(_STAGE_TIME.values())
     parts = ['%s %.1fs/%d' % (k, _STAGE_TIME[k], _STAGE_N[k])
              for k in sorted(_STAGE_TIME, key=lambda k: -_STAGE_TIME[k])]
-    mi = _load_model_tile.cache_info()
-    ki = _load_unwise_mask_tile.cache_info()
+    ti = _load_tile.cache_info()
     return ('destripe timing pid=%d frames=%d total=%.1fs | %s | '
-            'model cache %d/%d hit, mask cache %d/%d hit'
+            'tile cache %d/%d hit'
             % (os.getpid(), _FRAMES_TIMED, total, '  '.join(parts),
-               mi.hits, mi.hits + mi.misses, ki.hits, ki.hits + ki.misses))
+               ti.hits, ti.hits + ti.misses))
 
 
 def _maybe_report_timing():
@@ -161,7 +160,11 @@ def _maybe_report_timing():
     _FRAMES_TIMED += 1
     every = int(os.environ.get('DESTRIPE_TIMING', '0') or 0)
     if every > 0 and (_FRAMES_TIMED % every) == 0:
-        print(timing_report())
+        # diagnostics only: never let a reporting problem fail the frame
+        try:
+            print(timing_report())
+        except Exception as e:
+            print('destripe timing report failed:', e)
 
 # crowdsource is not pip-installed; unwise_bgcorr_coadd.py located it by
 # appending to sys.path. Do the same, but from $CROWDSOURCE_DIR when set so
@@ -540,7 +543,10 @@ def estimate_sky(residual, goodmask, star_mask, unwise_mask, npix=100):
     return sky_map
 
 
-def _smooth(a, sigma, truncate=4.0, min_fft_sigma=8.0):
+_KERNEL_SPECTRA = {}
+
+
+def _smooth(a, sigma, truncate=4.0, min_fft_sigma=8.0, block=32):
     """Gaussian smoothing, equivalent to scipy's gaussian_filter.
 
     mask_stars smooths with sigma = 100/2.355 and again with four times that.
@@ -555,6 +561,10 @@ def _smooth(a, sigma, truncate=4.0, min_fft_sigma=8.0):
     flip. Small sigma falls back to the direct filter, where FFT overhead would
     not pay for itself.
 
+    Rows are transformed `block` at a time so the padded buffer stays in cache;
+    each row's transform is independent of the others, so the result is
+    bit-identical to transforming all rows at once.
+
     The input must be finite: a single NaN would contaminate the entire output
     via the transform, so non-finite input takes the direct path instead.
     """
@@ -568,23 +578,31 @@ def _smooth(a, sigma, truncate=4.0, min_fft_sigma=8.0):
 
     out = np.asarray(a, dtype=np.float64)
     for axis in (0, 1):
-        out = np.moveaxis(out, axis, -1)
-        n = out.shape[-1]
+        src = np.moveaxis(out, axis, -1)
+        n = src.shape[-1]
         length = next_fast_len(n + 2 * radius + kern.size - 1)
+        key = (sigma, truncate, length)
+        kspec = _KERNEL_SPECTRA.get(key)
+        if kspec is None:
+            kspec = _KERNEL_SPECTRA[key] = rfft(kern, length)
+        rows = src if src.ndim == 2 else src.reshape(-1, n)
+        res = np.empty(rows.shape)
         # symmetric padding (as np.pad mode='symmetric') written straight into
         # the zero-filled transform buffer rfft(padded, length) would build
-        buf = np.zeros(out.shape[:-1] + (length,))
-        if radius <= n:
-            buf[..., radius:radius + n] = out
-            buf[..., :radius] = out[..., radius - 1::-1] if radius else out[..., :0]
-            buf[..., radius + n:n + 2 * radius] = out[..., :n - radius - 1:-1] if n > radius else out[..., ::-1]
-        else:
-            buf[..., :n + 2 * radius] = np.pad(
-                out, [(0, 0)] * (out.ndim - 1) + [(radius, radius)], mode='symmetric')
-        spec = rfft(buf, axis=-1)
-        spec *= rfft(kern, length)
-        out = np.moveaxis(irfft(spec, length, axis=-1)[..., 2 * radius:2 * radius + n],
-                          -1, axis)
+        buf = np.zeros((min(block, len(rows)), length))
+        for r0 in range(0, len(rows), block):
+            r = rows[r0:r0 + block]
+            b = buf[:len(r)]
+            if radius <= n:
+                b[:, radius:radius + n] = r
+                b[:, :radius] = r[:, radius - 1::-1] if radius else r[:, :0]
+                b[:, radius + n:n + 2 * radius] = r[:, :n - radius - 1:-1] if n > radius else r[:, ::-1]
+            else:
+                b[:, :n + 2 * radius] = np.pad(r, [(0, 0), (radius, radius)], mode='symmetric')
+            spec = rfft(b, axis=-1)
+            spec *= kspec
+            res[r0:r0 + len(r)] = irfft(spec, length, axis=-1)[:, 2 * radius:2 * radius + n]
+        out = np.moveaxis(res.reshape(src.shape), -1, axis)
     return out
 
 
@@ -625,7 +643,8 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     # Compact outliers: > k robust sigma from this exposure's own median
     good = work[np.isfinite(work)]
     center = np.median(good)
-    sigma = mad_std(good)
+    # astropy's mad_std(good), reusing the median just computed
+    sigma = np.median(np.abs(good - center), overwrite_input=True) * 1.482602218505602
     bright_locs = np.abs(work - center) > k_sigma * sigma
     bright_mask = _dilate(bright_locs, 2)
     work[bright_mask] = np.nan
