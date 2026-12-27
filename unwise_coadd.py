@@ -64,9 +64,10 @@ compare_moon_all = None # should get assigned in main
 # --destripe: a (atlas_data, model_dir, release, band) tuple, or None for no
 # stripe/background correction of the L1b frames before coaddition
 destripe_ctx = None # should get assigned in main
-# --save-corrected-images: directory for the stripe-corrected L1b frames, or None
-destripe_save_dir = None # should get assigned in main
-# --force-bg: recompute and overwrite saved corrected frames instead of reusing them?
+# --destripe-lanes-dir: directory where each frame's stripe (lane) correction
+# is saved and reused from, or None (--no-save-lanes)
+destripe_lanes_dir = None # should get assigned in main
+# --force-bg: recompute and overwrite saved lane corrections instead of reusing them?
 destripe_force = False # should get assigned in main
 # --destripe: {(scan_id, frame_num): included} from the frames table of a
 # coadd of the same tile without --destripe, or None. The exposures and
@@ -2578,31 +2579,34 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
     BGSTAT = "FAILED".
     '''
     import destripe_utils
+    atlas_data, model_dir, release, destripe_band = destripe_ctx
     ofn = None
-    if destripe_save_dir is not None:
-        ofn = destripe_utils.corrected_frame_path(destripe_save_dir, intfn)
+    if destripe_lanes_dir is not None:
+        ofn = destripe_utils.lanes_path(destripe_lanes_dir, intfn)
         if not destripe_force:
-            # The correction depends only on per-frame inputs, so a frame
-            # corrected for any other tile is reusable here. Read it at the
-            # point of use (not via a path resolved earlier) and fall through
-            # to recomputing if anything at all goes wrong.
-            cached = destripe_utils.load_corrected_exposure(
-                ofn, shape=fullimg.shape)
+            # The correction depends only on per-frame inputs, so lanes saved
+            # while coadding any other tile are reusable here; rebuilding the
+            # frame from them is bit-identical to recomputing. Fall through to
+            # recomputing if anything at all goes wrong.
+            cached = destripe_utils.load_lanes(ofn, fullimg.shape)
             if cached is not None:
-                debug('Destripe: cached', ofn)
-                return cached
+                lanes, uncorrected, stats = cached
+                debug('Destripe: reusing', ofn)
+                if lanes is None:
+                    return fullimg, stats
+                return (destripe_utils.apply_lanes(fullimg, lanes, destripe_band,
+                                                   uncorrected), stats)
 
     fullgood = ((fullmask & maskbits) == 0)
     fullgood[fullunc == 0] = False
     fullgood[np.logical_not(np.isfinite(fullimg))] = False
     fullgood[np.logical_not(np.isfinite(fullunc))] = False
 
-    atlas_data, model_dir, release, destripe_band = destripe_ctx
     t0 = Time()
     try:
-        corrected, stats = destripe_utils.destripe_frame(
+        corrected, stats, lanes, uncorrected = destripe_utils.destripe_frame(
             fullimg, fullgood, wcs, zp, float(ihdr['CRVAL1']), float(ihdr['CRVAL2']),
-            atlas_data, model_dir, destripe_band, release)
+            atlas_data, model_dir, destripe_band, release, return_lanes=True)
     except Exception:
         import traceback
         print('WARNING: stripe correction failed; using uncorrected frame', intfn)
@@ -2610,11 +2614,15 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
         return fullimg, destripe_utils.failed_stats()
     debug('Destripe:', stats['BGSTAT'], Time() - t0)
 
-    if ofn is not None and stats['BGSTAT'] == 'OK':
-        # Only 'OK' frames are actually modified, so only those are worth
-        # saving; 'NOPROJ'/'BIGSKY' frames bail out early and are cheap to redo.
-        destripe_utils.save_corrected_exposure(corrected, ihdr, ofn, stats=stats)
-        debug('Wrote', ofn)
+    if ofn is not None:
+        try:
+            destripe_utils.save_lanes(ofn, stats, lanes, uncorrected)
+            debug('Wrote', ofn)
+        except Exception:
+            # saving only avoids recomputing for other tiles; never fatal
+            print('WARNING: failed to save lane corrections to', ofn)
+            import traceback
+            traceback.print_exc()
     return corrected, stats
 
 def _coadd_one_round1(X, store_xy_coords=False):
@@ -3292,10 +3300,13 @@ def main():
                       help='For --destripe: unwise release tag used to find -msk.fits.gz artifact masks')
     parser.add_argument('--destripe-atlas', dest='destripe_atlas', default=None,
                       help='For --destripe: atlas FITS table with CRVAL and COADD_ID columns')
-    parser.add_argument('--save-corrected-images', dest='save_corrected_images',
-                      nargs='?', const='', default=None, metavar='DIR',
-                      help=('For --destripe: also write the stripe-corrected L1b intensity images, '
-                            'to DIR (default: <outdir>/corrected-frames)'))
+    parser.add_argument('--destripe-lanes-dir', dest='destripe_lanes_dir', default=None,
+                      metavar='DIR',
+                      help=('For --destripe: save each frame\'s stripe (lane) correction to DIR, '
+                            'and reuse corrections already saved there (by any tile) instead '
+                            'of recomputing them (default: <outdir>/destripe-lanes)'))
+    parser.add_argument('--no-save-lanes', dest='save_lanes', action='store_false', default=True,
+                      help='For --destripe: do not save or reuse lane corrections')
     parser.add_argument('--match-frames', dest='match_frames', default=None, metavar='PATH',
                       help=('For --destripe: keep exactly the exposures and quadrants that a '
                             'coadd of this tile without --destripe kept, read from its '
@@ -3303,8 +3314,8 @@ def main():
                             'Without this, the exposures and quadrants are chosen from the '
                             'corrected images.'))
     parser.add_argument('--force-bg', dest='force_bg', action='store_true', default=False,
-                      help=('For --save-corrected-images: recompute and overwrite saved corrected '
-                            'frames (default: reuse frames already saved there)'))
+                      help=('For --destripe: recompute and overwrite saved lane corrections '
+                            '(default: reuse the ones already saved)'))
     parser.add_argument('-v', '--verbose', dest='verbose', action='count',
                         default=0, help='Make more verbose')
 
@@ -3335,7 +3346,7 @@ def main():
 
     # (this needs to happen before the multiprocessing pools are created)
     global destripe_ctx
-    global destripe_save_dir
+    global destripe_lanes_dir
     global destripe_force
     if opt.destripe:
         if not opt.band in [None, 1, 2]:
@@ -3344,21 +3355,24 @@ def main():
                 or opt.destripe_atlas is None):
             parser.error('--destripe requires --destripe-model-dir, '
                          '--destripe-release, and --destripe-atlas')
-        destripe_ctx = get_destripe_context(opt.band or 1, opt.destripe_model_dir,
-                                            opt.destripe_release, opt.destripe_atlas)
-        if opt.save_corrected_images is not None:
-            destripe_save_dir = (opt.save_corrected_images or
-                                 os.path.join(opt.outdir, 'corrected-frames'))
+        if opt.save_lanes:
+            destripe_lanes_dir = (opt.destripe_lanes_dir or
+                                  os.path.join(opt.outdir, 'destripe-lanes'))
             destripe_force = opt.force_bg
-            print('Writing stripe-corrected L1b frames to', destripe_save_dir,
+            print('Saving stripe (lane) corrections to', destripe_lanes_dir,
                   '(overwriting existing ones)' if destripe_force else
                   '(reusing existing ones)')
-    elif opt.save_corrected_images is not None:
-        parser.error('--save-corrected-images requires --destripe')
+        elif opt.destripe_lanes_dir is not None:
+            parser.error('--destripe-lanes-dir conflicts with --no-save-lanes')
+    elif opt.destripe_lanes_dir is not None:
+        parser.error('--destripe-lanes-dir requires --destripe')
     if opt.match_frames is not None and not opt.destripe:
         parser.error('--match-frames requires --destripe')
-    if opt.force_bg and destripe_save_dir is None:
-        parser.error('--force-bg requires --save-corrected-images')
+    if opt.force_bg and destripe_lanes_dir is None:
+        parser.error('--force-bg requires --destripe (and not --no-save-lanes)')
+    if opt.destripe:
+        destripe_ctx = get_destripe_context(opt.band or 1, opt.destripe_model_dir,
+                                            opt.destripe_release, opt.destripe_atlas)
 
     if opt.threads:
         mp2 = multiproc(opt.threads)
@@ -3474,7 +3488,7 @@ def main():
                     # --destripe options are read from module globals set in
                     # main(), not passed through to one_coadd()
                     'destripe', 'destripe_model_dir', 'destripe_release',
-                    'destripe_atlas', 'save_corrected_images',
+                    'destripe_atlas', 'destripe_lanes_dir', 'save_lanes',
                     'force_bg', 'match_frames']:
             kwargs.pop(key)
 

@@ -221,13 +221,13 @@ _GALAXY_DILATION = 6
 _BIGOBJ_DILATION = 6
 
 # Per-exposure summary statistics; see _collect_stats. Written as FITS header
-# cards (by save_corrected_exposure) and as unwise_coadd.py WISE-table columns
+# cards (by save_lanes) and as unwise_coadd.py WISE-table columns
 # (lower-cased) when --destripe is active.
 STATS_KEYS = ["BGSTAT", "BGWRANGE", "BGMASKF", "BGSKYMED", "BGSKYRNG",
               "BGLANEAM", "BGCOVF"]
 _SENTINEL = -999.0   # FITS headers cannot hold NaN
 
-# Stamped into saved corrected exposures as UNW_DSTV, and required to match
+# Stamped into saved lane corrections as UNW_DSTV, and required to match
 # before one is reused as a cache entry. Bump this whenever a change to the
 # correction would make previously saved frames wrong: files written by an
 # older version are then ignored and recomputed rather than silently reused.
@@ -235,7 +235,8 @@ _SENTINEL = -999.0   # FITS headers cannot hold NaN
 #     omitting bit 19 'hard-saturated' on cryo-phase frames)
 # 2 = in-pipeline --destripe, using round 1's own maskbits and zeropoint
 # 3 = adds the optional per-channel offset correction (--destripe-channels)
-DESTRIPE_VERSION = 3
+# 4 = saves the lane corrections (save_lanes) instead of corrected frames
+DESTRIPE_VERSION = 4
 
 
 def exposure_overlaps_tile(exp_ra, exp_dec, tile_ra, tile_dec):
@@ -739,7 +740,17 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
     flat_residual -- unmasked residual, correction is APPLIED here
     Followed by a high pass filter to remove residual large-scale structure.
     """
-    output = flat_residual.copy()   # apply correction to unmasked
+    lanes = lane_patterns(work_res, band)
+    return flat_residual - lane_image(lanes, band, flat_residual.shape)
+
+
+def lane_patterns(work_res, band):
+    """
+    The 1-D stripe correction of each of the 16 lanes (see
+    apply_lane_correction), as a (16, 1016) float64 array: row i is the value
+    subtracted along lane i (W1: per image row, W2: per image column).
+    """
+    lanes = []
     lane_width = 64
     n_lanes = 16
     smooth_sigma = 3.0
@@ -775,14 +786,40 @@ def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
 
         cc_highpass = cc - gaussian_filter1d(cc, sigma=hp_sigma)
         cc_highpass[sparse_mask] = 0.0  # no correction at sparse position
+        lanes.append(cc_highpass)
 
-        # Apply to unmasked flat residual
+    return np.array(lanes)
+
+
+def lane_image(lanes, band, shape):
+    """Expand the (16, 1016) lane corrections to a full image of `shape`."""
+    img = np.zeros(shape, np.float64)
+    for i, cc in enumerate(lanes):
+        s = i * 64
+        e = min((i + 1) * 64, 1016)
         if band == 1:
-            output[slc] -= cc_highpass[:, None]
+            img[:, s:e] = cc[:, None]
         else:
-            output[slc] -= cc_highpass[None, :]
+            img[s:e, :] = cc[None, :]
+    return img
 
-    return output
+
+def apply_lanes(fullimg, lanes, band, uncorrected=None):
+    """
+    Rebuild a corrected frame from float32 lanes: `fullimg` minus the lane
+    corrections, except at `uncorrected` pixels (no star model or sky
+    estimate there) and non-finite pixels, which keep their input value.
+    destripe_frame(return_lanes=True) uses this too, so computing and
+    reloading give the same frame bit for bit. It differs from the float64
+    formula (return_lanes=False) only by float32 rounding of the lanes
+    (<~6e-5 DN).
+    """
+    out = fullimg - lane_image(lanes, band, fullimg.shape)
+    keep = ~np.isfinite(out)
+    if uncorrected is not None:
+        keep |= uncorrected
+    out[keep] = fullimg[keep]
+    return out.astype(fullimg.dtype)
 
 
 def _fin(x):
@@ -812,7 +849,7 @@ def failed_stats():
 def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
                     model_dir, band_num, release,
                     star_dn_threshold=30.0, dilation_iters=4, unwise_dilation_iters=1,
-                    sky_gradient_limit=300.0):
+                    sky_gradient_limit=300.0, return_lanes=False):
     """
     Correct one full L1b frame already loaded in memory (no file I/O for the
     frame itself -- the caller, unwise_coadd.py's round 1, has already read
@@ -820,7 +857,11 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     good-pixel map (same maskbits used for round 1's own goodmask), so the
     correction's pixel rejection is identical to round 1's.
 
-    Returns (corrected_image, stats). `corrected_image` is `fullimg`
+    Returns (corrected_image, stats), or with return_lanes=True
+    (corrected_image, stats, lanes, uncorrected) -- what save_lanes stores;
+    lanes is None when the frame is not corrected. With return_lanes=True the
+    lanes are float32 and the image is built from them by apply_lanes.
+    `corrected_image` is `fullimg`
     unmodified (same array) for the NOPROJ case (no overlapping model found
     -- e.g. no coadd tile has been built yet for this sky position) and for
     the BIGSKY case (residual sky gradient too large to trust the
@@ -834,7 +875,8 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
         coadd_ids, model_dir, band_num, release, wcs_exp, shape_out, atlas_data)
 
     if weight.max() == 0:
-        return fullimg, _collect_stats("NOPROJ", weight)
+        stats = _collect_stats("NOPROJ", weight)
+        return (fullimg, stats, None, None) if return_lanes else (fullimg, stats)
 
     with np.errstate(divide='ignore', invalid='ignore'):
         avg_stars_nm = np.where(weight > 0, sum_stars / weight, np.nan)
@@ -866,68 +908,110 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
         work_range = p95 - p5
 
     if work_range > sky_gradient_limit:
-        return fullimg, _collect_stats("BIGSKY", weight, work_res, sky_map, None, work_range)
+        stats = _collect_stats("BIGSKY", weight, work_res, sky_map, None, work_range)
+        return (fullimg, stats, None, None) if return_lanes else (fullimg, stats)
 
     with _stage('lane'):
-        corr_work_res = apply_lane_correction(work_res, flat_residual, band_num, unwise_mask)
+        lanes = lane_patterns(work_res, band_num)
+        corr_work_res = flat_residual - lane_image(lanes, band_num, flat_residual.shape)
 
     corrected = corr_work_res + stars_dn + sky_map
 
     nan_mask = ~np.isfinite(corrected)
     corrected[nan_mask] = fullimg[nan_mask]
 
+    # For save_lanes: pixels without a star model or sky estimate, which
+    # keep their input value.
+    uncorrected = ~np.isfinite(stars_dn + sky_map)
+    if not uncorrected.any():
+        uncorrected = None
+
     stats = _collect_stats("OK", weight, work_res, sky_map, flat_residual - corr_work_res, work_range)
     _maybe_report_timing()
-    return corrected.astype(fullimg.dtype), stats
+    if return_lanes:
+        # Lanes are saved as float32. Apply exactly those, the same way a
+        # later run reusing them does, so a frame's correction is identical
+        # whether it is computed here or reloaded.
+        lanes = lanes.astype(np.float32)
+        return apply_lanes(fullimg, lanes, band_num, uncorrected), stats, lanes, uncorrected
+    corrected = corrected.astype(fullimg.dtype)
+    return corrected, stats
 
 
-def corrected_frame_path(savedir, intfn):
-    """Mirror unwise_utils.get_l1b_file's directory layout under `savedir`,
-    from an existing L1b path: <savedir>/<scan_id[-2:]>/<scan_id>/<frame_num>/<basename>."""
-    base = os.path.basename(intfn).replace('.gz', '')
+def lanes_path(savedir, intfn):
+    """Where the lane corrections of L1b frame `intfn` are saved, mirroring
+    unwise_utils.get_l1b_file's directory layout under `savedir`:
+    <savedir>/<scan_id[-2:]>/<scan_id>/<frame_num>/<basename with -int- -> -lanes->."""
+    base = os.path.basename(intfn).replace('.gz', '').replace('-int-', '-lanes-')
     scan_id = base[:6]
     frame_dir = base[6:9]
     return os.path.join(savedir, scan_id[-2:], scan_id, frame_dir, base)
 
 
-def save_corrected_exposure(corrected_exposure, hdr_exp, output_path, stats=None):
+def save_lanes(output_path, stats, lanes=None, uncorrected=None):
+    """
+    Save one frame's correction: the (16, 1016) lane corrections, as
+    float32 to halve the storage (see apply_lanes),
+    the per-frame stats as header cards, and -- only if any -- the mask of
+    pixels left uncorrected. NOPROJ/BIGSKY frames (not corrected) are saved
+    with their stats and no lanes, so they are not recomputed either.
+    """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    if stats is not None:
-        for k, v in stats.items():
-            hdr_exp.add_record({"name": k, "value": v})
-    hdr_exp.add_record({"name": "UNW_DSTV", "value": DESTRIPE_VERSION,
-                        "comment": "unWISE stripe-correction version"})
+    hdr = fitsio.FITSHDR()
+    for k in STATS_KEYS:
+        v = stats[k]
+        if not isinstance(v, str):
+            # The frames table stores stats as float32. Header cards keep only
+            # 15 digits, which can flip float64 -> float32 rounding, so store
+            # the float32 value itself (exact in 15 digits).
+            v = float(np.float32(v))
+        hdr.add_record({"name": k, "value": v})
+    hdr.add_record({"name": "UNW_DSTV", "value": DESTRIPE_VERSION,
+                    "comment": "unWISE stripe-correction version"})
+    if lanes is None:
+        lanes = np.zeros(1, np.float32)  # placeholder; fitsio needs data
     tmp = f"{output_path}.{os.uname().nodename}.{os.getpid()}.tmp"
-    fitsio.write(tmp, corrected_exposure.astype(np.float32), header=hdr_exp, clobber=True)
+    with fitsio.FITS(tmp, 'rw', clobber=True) as F:
+        F.write(np.ascontiguousarray(lanes, np.float32), header=hdr, extname='LANES')
+        if uncorrected is not None:
+            F.write(uncorrected.astype(np.uint8), extname='UNCORR', compress='GZIP')
     os.replace(tmp, output_path)
 
 
-def load_corrected_exposure(path, shape=None):
+def load_lanes(path, shape):
     """
-    Read back a corrected exposure written by save_corrected_exposure, for use
-    as a cache entry. Returns (image, stats), or None if the file is absent,
-    unreadable, the wrong shape, or was not written by DESTRIPE_VERSION.
+    Read back a correction written by save_lanes, for a frame of `shape`.
+    Returns (lanes, uncorrected, stats) -- lanes is None for a frame that was
+    not corrected (NOPROJ/BIGSKY) -- or None if the file is absent,
+    unreadable, inconsistent, or was not written by DESTRIPE_VERSION.
 
-    The correction depends only on per-frame inputs, so a cached frame is valid
-    for any tile. Returning None simply means "recompute", so every failure
-    mode here is non-fatal by construction.
+    The correction depends only on per-frame inputs, so it is valid for any
+    tile. Returning None simply means "recompute", so every failure mode here
+    is non-fatal by construction.
     """
     try:
-        img, hdr = fitsio.read(path, header=True)
+        with fitsio.FITS(path) as F:
+            hdr = F['LANES'].read_header()
+            if int(hdr["UNW_DSTV"]) != DESTRIPE_VERSION:
+                return None
+            stats = {}
+            for k in STATS_KEYS:
+                v = hdr[k]
+                stats[k] = v.strip() if isinstance(v, str) else float(v)
+            if stats["BGSTAT"] not in ("OK", "NOPROJ", "BIGSKY"):
+                return None
+            if stats["BGSTAT"] != "OK":
+                return None, None, stats
+            lanes = F['LANES'].read()
+            if (lanes.shape != (16, 1016) or lanes.dtype.kind != 'f'
+                    or lanes.dtype.itemsize != 4 or shape != (1016, 1016)):
+                return None
+            lanes = lanes.astype(np.float32)
+            uncorrected = None
+            if 'UNCORR' in F:
+                uncorrected = F['UNCORR'].read().astype(bool)
+                if uncorrected.shape != shape:
+                    return None
     except Exception:
         return None
-    try:
-        if int(hdr["UNW_DSTV"]) != DESTRIPE_VERSION:
-            return None
-        if shape is not None and img.shape != shape:
-            return None
-        stats = {}
-        for k in STATS_KEYS:
-            v = hdr[k]
-            stats[k] = v.strip() if isinstance(v, str) else float(v)
-        # only fully corrected frames are saved, so anything else is suspect
-        if stats["BGSTAT"] != "OK":
-            return None
-    except Exception:
-        return None
-    return img.astype(np.float32), stats
+    return lanes, uncorrected, stats
