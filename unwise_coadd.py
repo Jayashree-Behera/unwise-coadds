@@ -69,11 +69,6 @@ destripe_ctx = None # should get assigned in main
 destripe_lanes_dir = None # should get assigned in main
 # --force-bg: recompute and overwrite saved lane corrections instead of reusing them?
 destripe_force = False # should get assigned in main
-# --destripe: {(scan_id, frame_num): included} from the frames table of a
-# coadd of the same tile without --destripe, or None. The exposures and
-# quadrants kept are then forced to match it, so the correction changes pixel
-# values but never which exposures go into the coadd.
-match_included = None # should get assigned in main
 # per-exposure outlier masks are only needed for --output_masks (or plots)
 want_output_masks = True # should get assigned in main
 
@@ -609,24 +604,11 @@ def split_one_quadrant(rimg, wise, quad_num, redo_sky=False, reference=None, del
     if reference is not None:
         warp = do_one_warp(rimg_quad, wise, reference, debug=debug, do_rebin=do_rebin)
 
-        forced = None
-        if match_included is not None and only_good_chi2:
-            # warp recovery: recover exactly the quadrants that the run
-            # without --destripe recovered
-            forced = match_included.get((str(wise.scan_id).strip(), int(wise.frame_num)))
-            if forced is not None:
-                forced = bool(forced & (2**rimg_quad.quadrant))
-                if forced and warp is None:
-                    print('WARNING: match frames: cannot recover quadrant %i of %s %i (no warp)' %
-                          (rimg_quad.quadrant, wise.scan_id, wise.frame_num))
-
         if warp is not None:
              rimg_quad.warp = warp
 #            if do_apply_warp kw set, modify rimg_quad.rimg by subtracting the warp image
-             if do_apply_warp and forced is None:
+             if do_apply_warp:
                  rimg_quad = apply_warp(rimg_quad, wise.band, save_raw=save_raw, only_good_chi2=only_good_chi2)
-             elif do_apply_warp and forced:
-                 rimg_quad = apply_warp(rimg_quad, wise.band, save_raw=save_raw, only_good_chi2=False)
     # clear some space in memory if x,y coords no longer needed
     if delete_xy_coords:
         rimg_quad.clear_xy_coords()
@@ -1775,13 +1757,6 @@ def _coadd_one_round2(X):
         print('WARNING: dropping exposure %s: n rchi pixels %i / %i' %
                (scanid, mm.nrchipix, mm.ncopix))
         mm.included = 0
-
-    if match_included is not None and rr.quadrant == -1:
-        forced = match_included.get((str(rr.scan_id).strip(), int(rr.frame_num)))
-        if forced is not None and bool(forced) != bool(mm.included):
-            print('Match frames: %s exposure %s, as in the run without --destripe' %
-                  ('keeping' if forced else 'dropping', scanid))
-            mm.included = int(bool(forced))
 
     if ps1:
         # save for later
@@ -3124,18 +3099,6 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
     r1_coadd = FirstRoundCoadd(coimg, cow, coppstd, coimgsq, con1)
     return rimgs, r1_coadd, rstats, cube
 
-def frames_table_path(outdir, coadd_id, band):
-    '''The -frames.fits table that one_coadd writes for this tile and band.'''
-    return os.path.join(get_dir_for_coadd(outdir, coadd_id),
-                        'unwise-%s-w%i-frames.fits' % (coadd_id, band))
-
-def read_match_included(fn):
-    '''{(scan_id, frame_num): included} from a -frames.fits table.'''
-    T = fitsio.read(fn, columns=['scan_id', 'frame_num', 'included'])
-    scan_ids = [s.decode() if isinstance(s, bytes) else str(s) for s in T['scan_id']]
-    return dict(((sid.strip(), int(f)), int(inc))
-                for sid, f, inc in zip(scan_ids, T['frame_num'], T['included']))
-
 def get_destripe_context(band, model_dir, release, atlas_path):
     '''
     Set up the inputs for the L1b stripe correction (--destripe): the atlas
@@ -3295,12 +3258,6 @@ def main():
                             'of recomputing them (default: <outdir>/destripe-lanes)'))
     parser.add_argument('--no-save-lanes', dest='save_lanes', action='store_false', default=True,
                       help='For --destripe: do not save or reuse lane corrections')
-    parser.add_argument('--match-frames', dest='match_frames', default=None, metavar='PATH',
-                      help=('For --destripe: keep exactly the exposures and quadrants that a '
-                            'coadd of this tile without --destripe kept, read from its '
-                            '-frames.fits table (PATH is that file, or that run\'s --outdir). '
-                            'Without this, the exposures and quadrants are chosen from the '
-                            'corrected images.'))
     parser.add_argument('--force-bg', dest='force_bg', action='store_true', default=False,
                       help=('For --destripe: recompute and overwrite saved lane corrections '
                             '(default: reuse the ones already saved)'))
@@ -3354,8 +3311,6 @@ def main():
             parser.error('--destripe-lanes-dir conflicts with --no-save-lanes')
     elif opt.destripe_lanes_dir is not None:
         parser.error('--destripe-lanes-dir requires --destripe')
-    if opt.match_frames is not None and not opt.destripe:
-        parser.error('--match-frames requires --destripe')
     if opt.force_bg and destripe_lanes_dir is None:
         parser.error('--force-bg requires --destripe (and not --no-save-lanes)')
     if opt.destripe:
@@ -3426,16 +3381,6 @@ def main():
     if opt.name:
         tile.coadd_id = opt.name
 
-    global match_included
-    if destripe_ctx is not None and opt.match_frames is not None:
-        # Make --destripe keep the same exposures and quadrants as the
-        # coadd without it.
-        fn = opt.match_frames
-        if os.path.isdir(fn):
-            fn = frames_table_path(fn, tile.coadd_id, opt.band)
-        print('Matching the exposures kept in', fn)
-        match_included = read_match_included(fn)
-
     ps = None
     if opt.plots:
         from astrometry.util.plotutils import PlotSequence
@@ -3477,7 +3422,7 @@ def main():
                     # main(), not passed through to one_coadd()
                     'destripe', 'destripe_model_dir', 'destripe_release',
                     'destripe_atlas', 'destripe_lanes_dir', 'save_lanes',
-                    'force_bg', 'match_frames']:
+                    'force_bg']:
             kwargs.pop(key)
 
         orig_name = tile.coadd_id
