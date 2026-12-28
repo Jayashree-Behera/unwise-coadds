@@ -16,7 +16,7 @@ from scipy.ndimage import binary_dilation, label
 from zp_lookup import ZPLookUp
 import random
 from warp_utils import WarpMetaParameters, mask_extreme_pix, compute_warp, apply_warp, gen_warp_table, update_included_bitmask, parse_write_quadrant_masks, RecoveryStats, pad_rebin_weighted, ReferenceImage, QuadrantWarp, reference_image_from_dir
-from unwise_utils import tile_to_radec, int_from_scan_frame, zeropointToScale, retrieve_git_version, get_dir_for_coadd, get_epoch_breaks, get_coadd_tile_wcs, get_l1b_file, download_frameset_1band, clear_partial_l1b_triplet, sanity_check_inputs, phase_from_scanid, header_reference_keywords, get_l1b_dirs, is_nearby, good_scan_mask, ascending
+from unwise_utils import tile_to_radec, int_from_scan_frame, zeropointToScale, retrieve_git_version, get_dir_for_coadd, get_epoch_breaks, get_coadd_tile_wcs, get_l1b_file, download_frameset_1band, sanity_check_inputs, phase_from_scanid, header_reference_keywords, get_l1b_dirs, is_nearby, good_scan_mask, ascending
 from hi_lo import HiLo
 # Keeps round-1 results on disk for very deep fields, where holding them all
 # in memory is what makes a pole field impossible; see r1_spill.py.
@@ -1131,25 +1131,13 @@ def one_coadd(ti, band, W, H, pixscale, WISE,
             download = False
             if wdir is None:
                 download = try_download
-                # Download into the 'missing' directory from l1b_dirs.yml rather
-                # than a cwd-relative path, so frames land in shared storage and
-                # are found by the wdirs['missing'] pass on later runs.
-                wdir = wdirs['missing']
+                wdir = 'merge_p1bm_frm'
 
             # the intensity image filename
             intfn = get_l1b_file(wdir, wise.scan_id, wise.frame_num, band, int_gz=int_gz)
 
             if download:
-                # An earlier interrupted download can leave one or two of the
-                # three files behind. That frame is unusable, but looks present
-                # enough to be skipped rather than refetched, so it would stay
-                # broken forever. Clear it before asking wget for the set.
-                nrm = clear_partial_l1b_triplet(intfn, int_gz=int_gz)
-                if nrm:
-                    print('Removed %i file(s) of an incomplete frame before '
-                          're-downloading:' % nrm, intfn)
-                download_frameset_1band(wise.scan_id, wise.frame_num, band,
-                                        dest_dir=wdirs['missing'])
+                download_frameset_1band(wise.scan_id, wise.frame_num, band)
 
             if not os.path.exists(intfn):
                 debug('does not exist:', intfn)
