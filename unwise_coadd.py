@@ -2404,7 +2404,6 @@ def coadd_wise(tile, cowcs, WISE, ps, band, mp1, mp2,
             masks.append(mm)
         if isinstance(rimgs, r1_spill.SpilledList):
             # round 2 has consumed every round-1 result
-            print(rimgs.store.stats())
             rimgs.close()
     else:
         # this will be screwed up if warp_all is True ...
@@ -2569,7 +2568,7 @@ def _destripe_frame(fullimg, fullmask, fullunc, maskbits, wcs, zp, ihdr, intfn):
     try:
         corrected, stats, lanes, uncorrected = destripe_utils.destripe_frame(
             fullimg, fullgood, wcs, zp, float(ihdr['CRVAL1']), float(ihdr['CRVAL2']),
-            atlas_data, model_dir, destripe_band, release, return_lanes=True)
+            atlas_data, model_dir, destripe_band, release)
     except Exception:
         import traceback
         print('WARNING: stripe correction failed; using uncorrected frame', intfn)
@@ -2879,10 +2878,9 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         # mp.map() would hold all of them in memory at once; imap() yields
         # them one at a time, in order, so each is written out and released
         # as it arrives.
-        spill_store = r1_spill.R1Store(nframes=len(WISE))
+        rimgs = r1_spill.SpilledList()
         print('Round 1: spilling results for %i exposures to %s'
-              % (len(WISE), spill_store.dir))
-        rimgs = r1_spill.SpilledList(spill_store)
+              % (len(WISE), rimgs.dir))
         args = ((wi, len(WISE), wise, table, L, ps, band, cowcs, medfilt,
                  checkmd5, zp_lookup_obj)
                 for wi, wise in enumerate(WISE))
@@ -2890,7 +2888,6 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
             rimgs.append(rr)
             del rr
         del args
-        print(spill_store.stats())
     elif reference is None:
         args = []
         for wi,wise in enumerate(WISE):

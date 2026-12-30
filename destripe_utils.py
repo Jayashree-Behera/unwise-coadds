@@ -106,66 +106,6 @@ if numba is not None:
 from unwise_utils import get_coadd_tile_wcs, zeropointToScale
 
 
-# ---------------------------------------------------------------------------
-# Stage timing.
-#
-# --destripe costs little extra CPU but a lot of extra wall time, which points
-# at blocking I/O rather than computation. Accumulate per-stage wall time in
-# each worker process so a run can say where the time actually goes, instead
-# of guessing. Accumulating is a couple of time() calls per stage; printing is
-# off unless $DESTRIPE_TIMING is set to a frame interval, so this is inert in
-# normal runs.
-# ---------------------------------------------------------------------------
-import time
-
-_STAGE_TIME = {}
-_STAGE_N = {}
-_FRAMES_TIMED = 0
-
-
-class _stage(object):
-    """Context manager accumulating wall time under `name`."""
-    __slots__ = ('name', 't0')
-
-    def __init__(self, name):
-        self.name = name
-
-    def __enter__(self):
-        self.t0 = time.time()
-        return self
-
-    def __exit__(self, *exc):
-        dt = time.time() - self.t0
-        _STAGE_TIME[self.name] = _STAGE_TIME.get(self.name, 0.0) + dt
-        _STAGE_N[self.name] = _STAGE_N.get(self.name, 0) + 1
-        return False
-
-
-def timing_report():
-    """One-line summary of accumulated stage times for this process."""
-    if not _STAGE_TIME:
-        return 'destripe timing: nothing recorded'
-    total = sum(_STAGE_TIME.values())
-    parts = ['%s %.1fs/%d' % (k, _STAGE_TIME[k], _STAGE_N[k])
-             for k in sorted(_STAGE_TIME, key=lambda k: -_STAGE_TIME[k])]
-    ti = _load_tile.cache_info()
-    return ('destripe timing pid=%d frames=%d total=%.1fs | %s | '
-            'tile cache %d/%d hit'
-            % (os.getpid(), _FRAMES_TIMED, total, '  '.join(parts),
-               ti.hits, ti.hits + ti.misses))
-
-
-def _maybe_report_timing():
-    global _FRAMES_TIMED
-    _FRAMES_TIMED += 1
-    every = int(os.environ.get('DESTRIPE_TIMING', '0') or 0)
-    if every > 0 and (_FRAMES_TIMED % every) == 0:
-        # diagnostics only: never let a reporting problem fail the frame
-        try:
-            print(timing_report())
-        except Exception as e:
-            print('destripe timing report failed:', e)
-
 # crowdsource is not pip-installed; unwise_bgcorr_coadd.py located it by
 # appending to sys.path. Do the same, but from $CROWDSOURCE_DIR when set so
 # the path is not baked in. Resolved lazily and cached by get_sky_im().
@@ -301,13 +241,12 @@ def _atlas_radec_map(atlas_data):
     return _ATLAS_RADEC_CACHE[key]
 
 
-def get_overlapping_coadds(exp_ra, exp_dec, atlas_data, margin_deg=1.7, overlap_only=True):
-    with _stage('overlaps'):
-        tile_coords = _atlas_tile_coords(atlas_data)
-        exp_coord = SkyCoord(ra=exp_ra * u.deg, dec=exp_dec * u.deg)
-        sep = tile_coords.separation(exp_coord)
-        matched = atlas_data[sep <= margin_deg * u.deg]
-    if overlap_only and len(matched) > 0:
+def get_overlapping_coadds(exp_ra, exp_dec, atlas_data, margin_deg=1.7):
+    tile_coords = _atlas_tile_coords(atlas_data)
+    exp_coord = SkyCoord(ra=exp_ra * u.deg, dec=exp_dec * u.deg)
+    sep = tile_coords.separation(exp_coord)
+    matched = atlas_data[sep <= margin_deg * u.deg]
+    if len(matched) > 0:
         # Conservative geometric overlap test: drops tiles within the radial
         # margin that can't actually overlap this exposure, so
         # _resample_tile doesn't waste a resample_with_wcs call (and
@@ -358,9 +297,8 @@ def _read_model_tile(coadd_id, model_dir, band_num):
         return None
 
     # ext=1 is full model (stars + sky); ext=2 is sky
-    with _stage('model_read'):
-        ext_model = fitsio.read(model_path, ext=1)
-        ext_sky = fitsio.read(model_path, ext=2)
+    ext_model = fitsio.read(model_path, ext=1)
+    ext_sky = fitsio.read(model_path, ext=2)
     stars_nanomag = (np.squeeze(ext_model).astype(np.float64) - np.squeeze(ext_sky).astype(np.float64))
     if stars_nanomag.ndim != 2:
         raise ValueError('model %s has shape %s, expected 2-D'
@@ -378,8 +316,7 @@ def _read_mask_tile(coadd_id, release):
     if not os.path.exists(msk_path):
         return None
 
-    with _stage('mask_read'):
-        msk_data = fitsio.read(msk_path)
+    msk_data = fitsio.read(msk_path)
     msk_data = msk_data & ~np.int32(1 << 6)   # drop tile-boundary bit
 
     # Build the three group masks as clean booleans BEFORE reprojection,
@@ -499,8 +436,7 @@ def project_tiles_onto_exposure(coadd_ids, model_dir, band_num, release, wcs_exp
             if masks is None:
                 continue
         try:
-            with _stage('resample'):
-                Yo, Xo, vals, bools = _resample_tile(wcs_exp, wcs_mod, model, masks)
+            Yo, Xo, vals, bools = _resample_tile(wcs_exp, wcs_mod, model, masks)
         except OverlapError:
             continue
         flat = Yo.astype(np.intp) * shape_out[1] + Xo    # (Yo, Xo) pairs are unique
@@ -704,56 +640,22 @@ def mask_stars(flat_residual, star_mask, unwise_mask, goodmask=None, k_sigma=5.0
     seeded[0] = False
     coherent_excess = seeded[labeled]
     work[coherent_excess] = np.nan
-    return work, star_mask | unwise_mask, bright_locs, rms_flag, coherent_excess
-
-
-def _nanmedian_small(a, axis):
-    """np.nanmedian(a, axis) for a 2-D float array whose `axis` is shorter
-    than 600, where numpy goes through np.ma.median: sort with NaNs last,
-    take the middle pair, sum it along the axis, / 2, NaN for an all-NaN
-    slice. Done here without the masked-array machinery, with the same
-    argsort on the same inf-filled data so even ties order identically, and
-    the same ndarray.sum reduction (which turns -0.0 + -0.0 into +0.0)."""
-    nan = np.isnan(a)
-    order = np.argsort(np.where(nan, np.inf, a), axis=axis)
-    srt = np.take_along_axis(a, order, axis=axis)
-    count = a.shape[axis] - nan.sum(axis=axis, keepdims=True)
-    h = count // 2
-    lo = np.where(count % 2 == 1, h, h - 1)
-    lh = np.concatenate([np.maximum(lo, 0), np.minimum(h, a.shape[axis] - 1)], axis=axis)
-    pair = np.take_along_axis(srt, lh, axis=axis)
-    # np.ma swaps a masked (NaN) pick, possible when +inf ties, for +inf
-    pair[np.isnan(pair)] = np.inf
-    med = pair.sum(axis=axis, keepdims=True)
-    np.true_divide(med, 2., out=med)
-    med[count == 0] = np.nan
-    return np.squeeze(med, axis=axis)
-
-
-def apply_lane_correction(work_res, flat_residual, band, unwise_mask=None):
-    """
-    Lane correction only: removes stripes pattern per 64-pixel channel.
-    W1: collapses across 64 columns per channel -> corrects along rows
-    W2: collapses across 64 rows per channel -> corrects along columns
-
-    work_res  -- star masked residual, used for ESTIMATING the correction
-    flat_residual -- unmasked residual, correction is APPLIED here
-    Followed by a high pass filter to remove residual large-scale structure.
-    """
-    lanes = lane_patterns(work_res, band)
-    return flat_residual - lane_image(lanes, band, flat_residual.shape)
+    return work
 
 
 def lane_patterns(work_res, band):
     """
-    The 1-D stripe correction of each of the 16 lanes (see
-    apply_lane_correction), as a (16, 1016) float64 array: row i is the value
-    subtracted along lane i (W1: per image row, W2: per image column).
+    The stripe pattern of each 64-pixel channel ("lane"), estimated from the
+    star-masked residual `work_res` and high-pass filtered to drop residual
+    large-scale structure.
+    W1: collapses across 64 columns per channel -> corrects along rows
+    W2: collapses across 64 rows per channel -> corrects along columns
+    Returns a (16, 1016) float64 array: row i is the value subtracted along
+    lane i (W1: per image row, W2: per image column).
     """
     lanes = []
     lane_width = 64
     n_lanes = 16
-    smooth_sigma = 3.0
     hp_sigma = 20
     short_axis = 1 if band == 1 else 0
 
@@ -774,7 +676,9 @@ def lane_patterns(work_res, band):
             work_slice[:, n_valid < 0.4 * lane_width] = np.nan   # mask sparse columns
 
         # Estimate from star-masked residual
-        pattern = _nanmedian_small(work_slice, short_axis)
+        with warnings.catch_warnings():  # all-NaN rows/cols -> NaN, handled below
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pattern = np.nanmedian(work_slice, axis=short_axis)
         sparse_mask = ~np.isfinite(pattern)
 
         if sparse_mask.any() and (~sparse_mask).sum() > 2:
@@ -782,9 +686,7 @@ def lane_patterns(work_res, band):
             pattern = np.interp(x, x[~sparse_mask], pattern[~sparse_mask])
         else:
             pattern = np.nan_to_num(pattern, nan=0.0)
-        cc = pattern #gaussian_filter1d(pattern, sigma=smooth_sigma)
-
-        cc_highpass = cc - gaussian_filter1d(cc, sigma=hp_sigma)
+        cc_highpass = pattern - gaussian_filter1d(pattern, sigma=hp_sigma)
         cc_highpass[sparse_mask] = 0.0  # no correction at sparse position
         lanes.append(cc_highpass)
 
@@ -809,10 +711,8 @@ def apply_lanes(fullimg, lanes, band, uncorrected=None):
     Rebuild a corrected frame from float32 lanes: `fullimg` minus the lane
     corrections, except at `uncorrected` pixels (no star model or sky
     estimate there) and non-finite pixels, which keep their input value.
-    destripe_frame(return_lanes=True) uses this too, so computing and
-    reloading give the same frame bit for bit. It differs from the float64
-    formula (return_lanes=False) only by float32 rounding of the lanes
-    (<~6e-5 DN).
+    destripe_frame uses this too, so computing and reloading give the same
+    frame bit for bit.
     """
     out = fullimg - lane_image(lanes, band, fullimg.shape)
     keep = ~np.isfinite(out)
@@ -849,7 +749,7 @@ def failed_stats():
 def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
                     model_dir, band_num, release,
                     star_dn_threshold=30.0, dilation_iters=4, unwise_dilation_iters=1,
-                    sky_gradient_limit=300.0, return_lanes=False):
+                    sky_gradient_limit=300.0):
     """
     Correct one full L1b frame already loaded in memory (no file I/O for the
     frame itself -- the caller, unwise_coadd.py's round 1, has already read
@@ -857,11 +757,10 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     good-pixel map (same maskbits used for round 1's own goodmask), so the
     correction's pixel rejection is identical to round 1's.
 
-    Returns (corrected_image, stats), or with return_lanes=True
-    (corrected_image, stats, lanes, uncorrected) -- what save_lanes stores;
-    lanes is None when the frame is not corrected. With return_lanes=True the
-    lanes are float32 and the image is built from them by apply_lanes.
-    `corrected_image` is `fullimg`
+    Returns (corrected_image, stats, lanes, uncorrected) -- what save_lanes
+    stores; lanes is None when the frame is not corrected. The lanes are
+    float32 and the image is built from them by apply_lanes, exactly as when
+    reusing saved lanes. `corrected_image` is `fullimg`
     unmodified (same array) for the NOPROJ case (no overlapping model found
     -- e.g. no coadd tile has been built yet for this sky position) and for
     the BIGSKY case (residual sky gradient too large to trust the
@@ -876,7 +775,7 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
 
     if weight.max() == 0:
         stats = _collect_stats("NOPROJ", weight)
-        return (fullimg, stats, None, None) if return_lanes else (fullimg, stats)
+        return fullimg, stats, None, None
 
     with np.errstate(divide='ignore', invalid='ignore'):
         avg_stars_nm = np.where(weight > 0, sum_stars / weight, np.nan)
@@ -887,21 +786,17 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     stars_dn = avg_stars_nm * zeropointToScale(zp)
     residual = fullimg - stars_dn
 
-    with _stage('dilate'):
-        star_locs = (stars_dn > star_dn_threshold)
-        star_mask = _dilate(star_locs, dilation_iters)
-        unwise_mask = _dilate(unwise_flagged, unwise_dilation_iters)
+    star_locs = (stars_dn > star_dn_threshold)
+    star_mask = _dilate(star_locs, dilation_iters)
+    unwise_mask = _dilate(unwise_flagged, unwise_dilation_iters)
 
-    with _stage('sky'):
-        sky_map = estimate_sky(residual, fullgood, star_mask, unwise_mask, npix=100)
+    sky_map = estimate_sky(residual, fullgood, star_mask, unwise_mask, npix=100)
     flat_residual = residual - sky_map
 
-    with _stage('mask_stars'):
-        work_res, combined_mask, _, _, _ = mask_stars(
-            flat_residual, star_mask=star_mask, unwise_mask=unwise_mask, goodmask=fullgood,
-        )
+    work_res = mask_stars(
+        flat_residual, star_mask=star_mask, unwise_mask=unwise_mask, goodmask=fullgood,
+    )
 
-    import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         p5, p95 = np.nanpercentile(work_res, [5, 95])
@@ -909,16 +804,10 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
 
     if work_range > sky_gradient_limit:
         stats = _collect_stats("BIGSKY", weight, work_res, sky_map, None, work_range)
-        return (fullimg, stats, None, None) if return_lanes else (fullimg, stats)
+        return fullimg, stats, None, None
 
-    with _stage('lane'):
-        lanes = lane_patterns(work_res, band_num)
-        corr_work_res = flat_residual - lane_image(lanes, band_num, flat_residual.shape)
-
-    corrected = corr_work_res + stars_dn + sky_map
-
-    nan_mask = ~np.isfinite(corrected)
-    corrected[nan_mask] = fullimg[nan_mask]
+    lanes = lane_patterns(work_res, band_num)
+    corr_work_res = flat_residual - lane_image(lanes, band_num, flat_residual.shape)
 
     # For save_lanes: pixels without a star model or sky estimate, which
     # keep their input value.
@@ -927,15 +816,11 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
         uncorrected = None
 
     stats = _collect_stats("OK", weight, work_res, sky_map, flat_residual - corr_work_res, work_range)
-    _maybe_report_timing()
-    if return_lanes:
-        # Lanes are saved as float32. Apply exactly those, the same way a
-        # later run reusing them does, so a frame's correction is identical
-        # whether it is computed here or reloaded.
-        lanes = lanes.astype(np.float32)
-        return apply_lanes(fullimg, lanes, band_num, uncorrected), stats, lanes, uncorrected
-    corrected = corrected.astype(fullimg.dtype)
-    return corrected, stats
+    # Lanes are saved as float32. Apply exactly those, the same way a later
+    # run reusing them does, so a frame's correction is identical whether it
+    # is computed here or reloaded.
+    lanes = lanes.astype(np.float32)
+    return apply_lanes(fullimg, lanes, band_num, uncorrected), stats, lanes, uncorrected
 
 
 def lanes_path(savedir, intfn):
