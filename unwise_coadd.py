@@ -2885,6 +2885,9 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
                  checkmd5, zp_lookup_obj)
                 for wi, wise in enumerate(WISE))
         for rr in mp.imap(_coadd_one_round1, args):
+            if rr is not None:
+                # set here, not in the loop below, so the result need not be re-saved
+                rr.included_round1 = True
             rimgs.append(rr)
             del rr
         del args
@@ -2936,8 +2939,8 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
         cube = np.zeros((len([rr for rr in rimgs if rr is not None]), H, W),
                         np.float32)
         z = 0
-    # A spilled list hands out a fresh copy on every read, so changes made
-    # here (included_round1, bgmatch) must be written back for round 2.
+    # A spilled list hands out a fresh copy on every read, so a change made
+    # here (bgmatch) must be written back for round 2.
     spilled = isinstance(rimgs, r1_spill.SpilledList)
     t0 = Time()
     for wi,rr in enumerate(rimgs):
@@ -2974,7 +2977,7 @@ def _coadd_wise_round1(cowcs, WISE, ps, band, table, L, tinyw, mp, medfilt,
             cube[(z,)+slc] = rr.rimg.astype(np.float32)
             z += 1
 
-        if spilled:
+        if spilled and bgmatch:
             rimgs[wi] = rr
             
         # if ps:
