@@ -34,13 +34,8 @@ import warnings
 from unwise_utils import get_coadd_tile_wcs, zeropointToScale
 
 
-# crowdsource is not pip-installed; unwise_bgcorr_coadd.py located it by
-# appending to sys.path. Do the same, but from $CROWDSOURCE_DIR when set so
-# the path is not baked in. Resolved lazily and cached by get_sky_im().
-_CROWDSOURCE_DEFAULTS = [
-    "/pscratch/sd/s/shreeb/shreeb/crowdsource/crowdsource",
-    "/pscratch/sd/s/shreeb/shreeb/crowdsource",
-]
+# crowdsource is not pip-installed: it is found through $CROWDSOURCE_DIR.
+# Resolved lazily and cached by get_sky_im().
 _sky_im = None
 
 
@@ -57,7 +52,7 @@ def get_sky_im():
         return _sky_im
     tried = []
     for cand in ([os.environ["CROWDSOURCE_DIR"]]
-                 if os.environ.get("CROWDSOURCE_DIR") else _CROWDSOURCE_DEFAULTS):
+                 if os.environ.get("CROWDSOURCE_DIR") else []):
         for p in (cand, os.path.join(cand, "crowdsource")):
             if os.path.isdir(p) and p not in sys.path:
                 sys.path.append(p)
@@ -68,7 +63,7 @@ def get_sky_im():
         raise ImportError(
             "could not import crowdsource_base.sky_im, needed by --destripe; "
             "set $CROWDSOURCE_DIR to your crowdsource checkout. Tried: %s (%s)"
-            % (", ".join(tried), e))
+            % (", ".join(tried) or "nothing, $CROWDSOURCE_DIR is not set", e))
     _sky_im = sky_im
     return _sky_im
 
@@ -77,7 +72,7 @@ _TILE_PS = 2.75 / 3600.0          # unWISE coadd pixel scale [deg/px]
 _EXP_HALFDIAG = 1016 * 2.75 / 3600.0 * np.sqrt(2) / 2   # ~0.549 deg
 _OVERLAP_PAD = _EXP_HALFDIAG / _TILE_PS + 20            # ~738 px, +20 px safety for SIP/rounding
 
-# unWISE artifact-mask bit groups (bit 6, tile boundary, is left out)
+# unWISE artifact-mask bit groups (bit 6, pixel centre not primary, is left out)
 _PSF_BITS = sum(1 << b for b in [0, 1, 2, 3, 4, 5, 7, 8, 11, 12, 13, 14, 15,
                                  16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
                                  27, 28, 29, 30])

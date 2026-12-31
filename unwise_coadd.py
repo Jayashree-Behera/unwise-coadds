@@ -3244,7 +3244,7 @@ def main():
     parser.add_argument('--no_output_masks', dest='output_masks', action='store_false', default=True,
                       help='Turn off writing of per-exposure mask outputs.')
     parser.add_argument('--destripe', dest='destripe', action='store_true', default=False,
-                      help='Remove the per-channel stripe pattern from the W1/W2 L1b frames before coadding?')
+                      help='Remove the per-channel stripe pattern from the W1/W2 L1b frames before coadding? Needs $CROWDSOURCE_DIR (crowdsource checkout).')
     parser.add_argument('--destripe-model-dir', dest='destripe_model_dir', default=None,
                       help='For --destripe: directory of crowdsource model images, <coadd_id>.<band>.mod.fits')
     parser.add_argument('--destripe-release', dest='destripe_release', default=None,
