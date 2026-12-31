@@ -10,7 +10,8 @@ each, to keep the file count (inode quota) low; a chunk is deleted once all
 of its results have been consumed.
 
 Spilling only lowers memory when round 2 runs serially (the default, and with
---threads1 alone). With --threads, round 2 loads every result back into RAM.
+--threads1 alone). The parallel round 2 of --threads cannot be used anyway:
+it stops with an error (maskiter is never defined), an existing bug in main.
 
 $UNWISE_SPILL_DIR: where to write (default $SCRATCH). Must not be /tmp on
                    Perlmutter, which is itself in RAM.
