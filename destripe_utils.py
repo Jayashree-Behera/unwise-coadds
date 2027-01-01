@@ -99,7 +99,8 @@ _SENTINEL = -999.0   # FITS headers cannot hold NaN
 # 2 = in-pipeline --destripe, using round 1's own maskbits and zeropoint
 # 3 = adds the optional per-channel offset correction (--destripe-channels)
 # 4 = saves the lane corrections (save_lanes) instead of corrected frames
-DESTRIPE_VERSION = 4
+# 5 = lane corrections saved and applied as float64 (were float32)
+DESTRIPE_VERSION = 5
 
 
 def exposure_overlaps_tile(exp_ra, exp_dec, tile_ra, tile_dec):
@@ -551,7 +552,7 @@ def lane_image(lanes, band, shape):
 
 def apply_lanes(fullimg, lanes, band, uncorrected=None):
     """
-    Rebuild a corrected frame from float32 lanes: `fullimg` minus the lane
+    Rebuild a corrected frame from the lanes: `fullimg` minus the lane
     corrections, except at `uncorrected` pixels (no star model or sky
     estimate there) and non-finite pixels, which keep their input value.
     destripe_frame uses this too, so computing and reloading give the same
@@ -601,9 +602,9 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
     correction's pixel rejection is identical to round 1's.
 
     Returns (corrected_image, stats, lanes, uncorrected) -- what save_lanes
-    stores; lanes is None when the frame is not corrected. The lanes are
-    float32 and the image is built from them by apply_lanes, exactly as when
-    reusing saved lanes. `corrected_image` is `fullimg`
+    stores; lanes is None when the frame is not corrected. The image is
+    built from the lanes by apply_lanes, exactly as when reusing saved
+    lanes. `corrected_image` is `fullimg`
     unmodified (same array) for the NOPROJ case (no overlapping model found
     -- e.g. no coadd tile has been built yet for this sky position) and for
     the BIGSKY case (residual sky gradient too large to trust the
@@ -659,10 +660,8 @@ def destripe_frame(fullimg, fullgood, wcs_exp, zp, ra_exp, dec_exp, atlas_data,
         uncorrected = None
 
     stats = _collect_stats("OK", weight, work_res, sky_map, flat_residual - corr_work_res, work_range)
-    # Lanes are saved as float32. Apply exactly those, the same way a later
-    # run reusing them does, so a frame's correction is identical whether it
-    # is computed here or reloaded.
-    lanes = lanes.astype(np.float32)
+    # Apply the lanes the same way a later run reusing them does, so a
+    # frame's correction is identical whether it is computed here or reloaded.
     return apply_lanes(fullimg, lanes, band_num, uncorrected), stats, lanes, uncorrected
 
 
@@ -678,8 +677,7 @@ def lanes_path(savedir, intfn):
 
 def save_lanes(output_path, stats, lanes=None, uncorrected=None):
     """
-    Save one frame's correction: the (16, 1016) lane corrections, as
-    float32 to halve the storage (see apply_lanes),
+    Save one frame's correction: the (16, 1016) float64 lane corrections,
     the per-frame stats as header cards, and -- only if any -- the mask of
     pixels left uncorrected. NOPROJ/BIGSKY frames (not corrected) are saved
     with their stats and no lanes, so they are not recomputed either.
@@ -697,10 +695,10 @@ def save_lanes(output_path, stats, lanes=None, uncorrected=None):
     hdr.add_record({"name": "UNW_DSTV", "value": DESTRIPE_VERSION,
                     "comment": "unWISE stripe-correction version"})
     if lanes is None:
-        lanes = np.zeros(1, np.float32)  # placeholder; fitsio needs data
+        lanes = np.zeros(1, np.float64)  # placeholder; fitsio needs data
     tmp = f"{output_path}.{os.uname().nodename}.{os.getpid()}.tmp"
     with fitsio.FITS(tmp, 'rw', clobber=True) as F:
-        F.write(np.ascontiguousarray(lanes, np.float32), header=hdr, extname='LANES')
+        F.write(np.ascontiguousarray(lanes, np.float64), header=hdr, extname='LANES')
         if uncorrected is not None:
             F.write(uncorrected.astype(np.uint8), extname='UNCORR', compress='GZIP')
     os.replace(tmp, output_path)
@@ -732,9 +730,9 @@ def load_lanes(path, shape):
                 return None, None, stats
             lanes = F['LANES'].read()
             if (lanes.shape != (16, 1016) or lanes.dtype.kind != 'f'
-                    or lanes.dtype.itemsize != 4 or shape != (1016, 1016)):
+                    or lanes.dtype.itemsize != 8 or shape != (1016, 1016)):
                 return None
-            lanes = lanes.astype(np.float32)
+            lanes = lanes.astype(np.float64)
             uncorrected = None
             if 'UNCORR' in F:
                 uncorrected = F['UNCORR'].read().astype(bool)
